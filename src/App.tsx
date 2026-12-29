@@ -42,7 +42,9 @@ import {
   SIDECAR_FILENAME,
   writeSidecarBackupToDirectory,
 } from './engine/scanner';
+import { useWorkspaceOrchestrator } from './hooks/useWorkspaceOrchestrator';
 import {
+  clearScanCheckpoint,
   clearWorkspaceState,
   DEFAULT_OLLAMA_CONFIG,
   deleteVault,
@@ -50,6 +52,8 @@ import {
   listSavedVaults,
   loadActiveVaultName,
   loadDirectoryHandle,
+  loadOperationJournal,
+  loadScanCheckpoint,
   loadWorkspaceState,
   parseImportedWorkspaceJson,
   saveDirectoryHandle,
@@ -68,6 +72,7 @@ import {
   ClarificationOption,
   DAM_EXTENSIONS,
   DEFAULT_GLOBAL_TAGS,
+  DEFAULT_ORGANIZATION_CONFIG,
   DomainLayer,
   FileNode,
   FileProcessingState,
@@ -77,9 +82,12 @@ import {
   ManualLink,
   ManualLinkType,
   OllamaConfig,
+  OperationJournalEntry,
   OperationPlan,
+  OrganizationConfig,
   ParaStatus,
   ReviewTask,
+  ScanCheckpoint,
   ScanSession,
   SemanticRelationship,
   ThemeMode,
@@ -108,6 +116,10 @@ export default function App() {
   const [relationships, setRelationships] = useState<SemanticRelationship[]>([]);
   const [reviewTasks, setReviewTasks] = useState<ReviewTask[]>([]);
   const [operationPlans, setOperationPlans] = useState<OperationPlan[]>([]);
+  const [operationJournal, setOperationJournal] = useState<OperationJournalEntry[]>([]);
+  const [organizationConfig, setOrganizationConfig] = useState<OrganizationConfig>(
+    DEFAULT_ORGANIZATION_CONFIG
+  );
   const [scanSessions, setScanSessions] = useState<ScanSession[]>([]);
   const [auditLog, setAuditLog] = useState<AuditEvent[]>([]);
   const [folderRules, setFolderRules] = useState<FolderRule[]>([]);
@@ -148,6 +160,17 @@ export default function App() {
   const fallbackFolderInputRef = useRef<HTMLInputElement | null>(null);
   const zeroStateImportRef = useRef<HTMLInputElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const inspectRecoveryRef = useRef<
+    | ((
+        targetWorkspace: string,
+        sessions: ScanSession[],
+        checkpoint: ScanCheckpoint | null,
+        plans: OperationPlan[],
+        journal: OperationJournalEntry[],
+        persistedNodes?: FileNode[]
+      ) => void)
+    | null
+  >(null);
 
   const recordAuditEvents = useCallback((events: AuditEvent[]) => {
     if (events.length === 0) return;
@@ -206,20 +229,38 @@ export default function App() {
       setSavedVaults(registry);
 
       if (activeVaultName) {
-        const [saved, dirHandle] = await Promise.all([
+        const [saved, dirHandle, savedCheckpoint, savedJournal] = await Promise.all([
           loadWorkspaceState(activeVaultName),
           loadDirectoryHandle<FsHandleLike>(activeVaultName),
+          loadScanCheckpoint(activeVaultName),
+          loadOperationJournal(activeVaultName),
         ]);
         if (!active) return;
-        if (saved && saved.nodes.length > 0 && saved.workspaceName !== UNMOUNTED_WORKSPACE) {
-          workspaceStateRef.current = 'READY';
+        const effectiveCheckpoint = savedCheckpoint ?? saved?.activeScanCheckpoint ?? null;
+        if (
+          saved &&
+          saved.workspaceName !== UNMOUNTED_WORKSPACE &&
+          (saved.nodes.length > 0 || Boolean(effectiveCheckpoint))
+        ) {
+          const mergedJournal =
+            savedJournal.length > 0 ? savedJournal : (saved.operationJournal ?? []);
+          const nextOrgConfig = saved.organizationConfig ?? DEFAULT_ORGANIZATION_CONFIG;
+          const hydratedState: WorkspaceLifecycleState =
+            effectiveCheckpoint?.state === 'PAUSED'
+              ? 'PAUSED'
+              : saved.nodes.length > 0
+                ? 'READY'
+                : 'MOUNTED';
+          workspaceStateRef.current = hydratedState;
           evolutionEnvelopeRef.current = {
             schemaVersion: saved.schemaVersion,
-            workspaceState: 'READY',
+            workspaceState: hydratedState,
             relationships: saved.relationships,
             scanSessions: saved.scanSessions,
             reviewTasks: saved.reviewTasks,
             operationPlans: saved.operationPlans,
+            operationJournal: mergedJournal,
+            organizationConfig: nextOrgConfig,
             auditLog: saved.auditLog,
             preservedUnknownFields: saved.preservedUnknownFields,
           };
@@ -229,6 +270,8 @@ export default function App() {
           setRelationships(saved.relationships ?? []);
           setReviewTasks(saved.reviewTasks ?? []);
           setOperationPlans(saved.operationPlans ?? []);
+          setOperationJournal(mergedJournal);
+          setOrganizationConfig(nextOrgConfig);
           setScanSessions(saved.scanSessions ?? []);
           setAuditLog(saved.auditLog ?? []);
           setFolderRules(saved.folderRules);
@@ -236,6 +279,14 @@ export default function App() {
           setTheme(saved.theme);
           setOllama(saved.ollama);
           setSavedDirHandle(dirHandle);
+          inspectRecoveryRef.current?.(
+            saved.workspaceName,
+            saved.scanSessions ?? [],
+            effectiveCheckpoint,
+            saved.operationPlans ?? [],
+            mergedJournal,
+            saved.nodes
+          );
         } else {
           workspaceStateRef.current = 'UNMOUNTED';
           evolutionEnvelopeRef.current = { workspaceState: 'UNMOUNTED' };
@@ -244,6 +295,8 @@ export default function App() {
           setRelationships([]);
           setReviewTasks([]);
           setOperationPlans([]);
+          setOperationJournal([]);
+          setOrganizationConfig(DEFAULT_ORGANIZATION_CONFIG);
           setScanSessions([]);
           setAuditLog([]);
           setSavedDirHandle(null);
@@ -256,6 +309,8 @@ export default function App() {
         setRelationships([]);
         setReviewTasks([]);
         setOperationPlans([]);
+        setOperationJournal([]);
+        setOrganizationConfig(DEFAULT_ORGANIZATION_CONFIG);
         setScanSessions([]);
         setAuditLog([]);
         setSavedDirHandle(null);
@@ -297,8 +352,16 @@ export default function App() {
       relationships: semanticRelationships,
       reviewTasks: activeReviewTasks,
       operationPlans,
+      operationJournal,
+      organizationConfig,
     };
-  }, [semanticRelationships, activeReviewTasks, operationPlans]);
+  }, [
+    semanticRelationships,
+    activeReviewTasks,
+    operationPlans,
+    operationJournal,
+    organizationConfig,
+  ]);
 
   // Auto-persist active mounted workspace to Multi-Vault IndexedDB + update registry
   useEffect(() => {
@@ -319,6 +382,8 @@ export default function App() {
         relationships: semanticRelationships,
         reviewTasks: activeReviewTasks,
         operationPlans,
+        operationJournal,
+        organizationConfig,
         folderRules,
         globalTags,
         theme,
@@ -338,6 +403,8 @@ export default function App() {
     semanticRelationships,
     activeReviewTasks,
     operationPlans,
+    operationJournal,
+    organizationConfig,
     folderRules,
     globalTags,
     theme,
@@ -578,12 +645,67 @@ export default function App() {
   const buildPreservedNodeMap = useCallback(() => {
     const map = new Map<string, FileNode>();
     nodes.forEach((n) => {
-      if (n.locked || n.userModified) {
+      if (n.locked || n.userModified || n.verified) {
         map.set(makeNodeKey(n.rootName, n.relativePath), n);
       }
     });
     return map;
   }, [nodes]);
+
+  const buildWorkspaceSnapshotForCommit = useCallback(
+    (
+      targetWorkspaceName: string,
+      committedNodes: FileNode[],
+      session?: ScanSession,
+      workspaceStateOverride?: WorkspaceLifecycleState
+    ): WorkspacePersistedState => {
+      const sameWorkspace = targetWorkspaceName === workspaceName;
+      const baseSessions = sameWorkspace ? (evolutionEnvelopeRef.current.scanSessions ?? scanSessions) : [];
+      const mergedSessions = session
+        ? [...baseSessions.filter((s) => s.id !== session.id), session].slice(-20)
+        : baseSessions;
+
+      return {
+        ...(sameWorkspace ? evolutionEnvelopeRef.current : {}),
+        version: WORKSPACE_SCHEMA_VERSION,
+        schemaVersion: Math.max(
+          WORKSPACE_SCHEMA_VERSION,
+          evolutionEnvelopeRef.current.schemaVersion ?? WORKSPACE_SCHEMA_VERSION
+        ),
+        workspaceName: targetWorkspaceName,
+        workspaceState:
+          workspaceStateOverride ??
+          (committedNodes.length > 0 ? 'READY' : 'MOUNTED'),
+        nodes: committedNodes,
+        manualLinks: sameWorkspace ? manualLinks : [],
+        relationships: sameWorkspace ? semanticRelationships : [],
+        reviewTasks: sameWorkspace ? activeReviewTasks : [],
+        operationPlans: sameWorkspace ? operationPlans : [],
+        operationJournal: sameWorkspace ? operationJournal : [],
+        organizationConfig,
+        scanSessions: mergedSessions,
+        folderRules,
+        globalTags,
+        theme,
+        ollama,
+        updatedAt: Date.now(),
+      };
+    },
+    [
+      workspaceName,
+      scanSessions,
+      manualLinks,
+      semanticRelationships,
+      activeReviewTasks,
+      operationPlans,
+      operationJournal,
+      organizationConfig,
+      folderRules,
+      globalTags,
+      theme,
+      ollama,
+    ]
+  );
 
   const applyScanResult = useCallback(
     (result: ScanResult) => {
@@ -598,6 +720,8 @@ export default function App() {
 
       const newNodeIds = new Set(result.nodes.map((n) => n.id));
       const remappedCount = Object.keys(result.idRemap).length;
+      const isIncompleteScan =
+        result.session?.state === 'PAUSED' || result.session?.state === 'CANCELLED';
 
       // Preserve scan session history and audit events cleanly across scans
       const prevSessions =
@@ -612,7 +736,7 @@ export default function App() {
         setReviewTasks([]);
         setOperationPlans([]);
         setSelectedNodeId(null);
-      } else {
+      } else if (!isIncompleteScan) {
         setManualLinks((prev) => {
           const seen = new Set<string>();
           const remapped: ManualLink[] = [];
@@ -638,7 +762,9 @@ export default function App() {
         });
       }
 
-      const incomingSessions = result.session ? [...prevSessions, result.session].slice(-20) : prevSessions;
+      const incomingSessions = result.session
+        ? [...prevSessions.filter((s) => s.id !== result.session!.id), result.session].slice(-20)
+        : prevSessions;
       const incomingAudit: AuditEvent[] = result.auditEvents ?? [];
       const mergedAudit = appendAuditEvents(prevAudit, incomingAudit);
       evolutionEnvelopeRef.current = {
@@ -648,10 +774,12 @@ export default function App() {
       };
       setScanSessions(incomingSessions);
       setAuditLog(mergedAudit);
-      advanceWorkspaceState(
-        result.nodes.length > 0 ? 'READY' : 'MOUNTED',
-        `Scan session completed for "${result.rootName}" (${result.nodes.length} files).`
-      );
+      if (!isIncompleteScan) {
+        advanceWorkspaceState(
+          result.nodes.length > 0 ? 'READY' : 'MOUNTED',
+          `Scan session completed for "${result.rootName}" (${result.nodes.length} files).`
+        );
+      }
 
       setWorkspaceName(result.rootName);
       setNodes(result.nodes);
@@ -659,33 +787,98 @@ export default function App() {
       setSelectedTagFilter(null);
       setPendingSidecar(result.sidecarBackup ?? null);
 
-      const moveNotice =
-        remappedCount > 0 ? ` Preserved ${remappedCount} moved/renamed file(s).` : '';
-      const sidecarNotice = result.sidecarBackup
-        ? ` Found ${SIDECAR_FILENAME} sidecar backup.`
-        : '';
-      const capNotice = result.capped
-        ? ` Safety cap reached (${MAX_SCAN_FILES.toLocaleString()} files max) — scan a subfolder for full coverage.`
-        : '';
-      setScanStatus(
-        `Scanned ${result.nodes.length} files from "${result.rootName}" (${result.skippedCount} ignored).${moveNotice}${sidecarNotice}${capNotice}`
-      );
+      if (!isIncompleteScan) {
+        const moveNotice =
+          remappedCount > 0 ? ` Preserved ${remappedCount} moved/renamed file(s).` : '';
+        const sidecarNotice = result.sidecarBackup
+          ? ` Found ${SIDECAR_FILENAME} sidecar backup.`
+          : '';
+        const capNotice = result.capped
+          ? ` Safety cap reached (${MAX_SCAN_FILES.toLocaleString()} files max) — scan a subfolder for full coverage.`
+          : '';
+        setScanStatus(
+          `Scanned ${result.nodes.length} files from "${result.rootName}" (${result.skippedCount} ignored).${moveNotice}${sidecarNotice}${capNotice}`
+        );
+      }
     },
     [workspaceName, advanceWorkspaceState]
   );
 
+  const openPlansModal = useCallback(() => {
+    setSettingsTab('plans');
+    setSettingsOpen(true);
+  }, []);
+
+  const orchestrator = useWorkspaceOrchestrator({
+    workspaceName,
+    nodes,
+    manualLinks,
+    semanticRelationships,
+    operationPlans,
+    operationJournal,
+    organizationConfig,
+    folderRules,
+    savedDirHandle,
+    setWorkspaceName,
+    setSavedVaults,
+    setNodes,
+    setManualLinks,
+    setRelationships,
+    setOperationPlans,
+    setOperationJournal,
+    setScanSessions,
+    setSelectedNodeId,
+    setScanning,
+    setScanStatus,
+    recordAuditEvents,
+    advanceWorkspaceState,
+    buildPreservedNodeMap,
+    buildWorkspaceSnapshotForCommit,
+    applyScanResult,
+    openPlansModal,
+  });
+
+  inspectRecoveryRef.current = orchestrator.inspectRecoveryState;
+
   const handleScanDirectory = useCallback(async () => {
     const prevState = workspaceStateRef.current;
+    const control = orchestrator.createScanControlSignal();
     advanceWorkspaceState('SCANNING', 'Starting directory scan.', 'HUMAN');
     setScanning(true);
     setScanStatus('Opening folder picker...');
     const preservedMap = buildPreservedNodeMap();
 
     try {
-      const result = await scanWithDirectoryPicker(folderRules, preservedMap, (count) => {
-        setScanStatus(`Scanning ${count} files...`);
-      });
+      const result = await scanWithDirectoryPicker(
+        folderRules,
+        preservedMap,
+        (count) => {
+          setScanStatus(`Scanning ${count.toLocaleString()} files...`);
+        },
+        {
+          controller: control,
+          ignoreFolders: [organizationConfig.trashFolder],
+          onCheckpoint: orchestrator.handleCheckpointEmitted,
+        }
+      );
+      if (result.session?.state === 'CANCELLED') {
+        if (result.nodes.length > 0) {
+          applyScanResult(result);
+          await orchestrator.finalizeScanPersistence(result);
+          advanceWorkspaceState('READY', 'Directory scan cancelled — committed files preserved.', 'HUMAN');
+          setScanStatus(
+            `Scan cancelled cleanly — ${result.nodes.length.toLocaleString()} committed file(s) preserved.`
+          );
+        } else {
+          await orchestrator.finalizeScanPersistence(result);
+          advanceWorkspaceState(prevState, 'Directory scan cancelled by user.', 'HUMAN');
+          setScanStatus('Scan cancelled cleanly — existing workspace preserved.');
+        }
+        setScanning(false);
+        return;
+      }
       applyScanResult(result);
+      await orchestrator.finalizeScanPersistence(result);
       setScanning(false);
     } catch (err) {
       const name = err instanceof Error ? err.name : '';
@@ -701,12 +894,22 @@ export default function App() {
       setScanStatus('Using sandbox folder selector...');
       setScanning(false);
       fallbackFolderInputRef.current?.click();
+    } finally {
+      orchestrator.clearScanControlSignal();
     }
-  }, [advanceWorkspaceState, applyScanResult, buildPreservedNodeMap, folderRules]);
+  }, [
+    advanceWorkspaceState,
+    applyScanResult,
+    buildPreservedNodeMap,
+    folderRules,
+    organizationConfig.trashFolder,
+    orchestrator,
+  ]);
 
   const handleResyncDirectory = useCallback(async () => {
     if (!savedDirHandle) return;
     const prevState = workspaceStateRef.current;
+    const control = orchestrator.createScanControlSignal();
     advanceWorkspaceState('SCANNING', `Re-syncing "${savedDirHandle.name}".`, 'HUMAN');
     setScanning(true);
     setScanStatus(`Re-syncing "${savedDirHandle.name}"...`);
@@ -718,18 +921,48 @@ export default function App() {
         folderRules,
         preservedMap,
         (count) => {
-          setScanStatus(`Re-syncing ${count} files...`);
+          setScanStatus(`Re-syncing ${count.toLocaleString()} files...`);
+        },
+        {
+          controller: control,
+          existingNodes: nodes,
+          ignoreFolders: [organizationConfig.trashFolder],
+          onCheckpoint: orchestrator.handleCheckpointEmitted,
         }
       );
+      if (result.session?.state === 'CANCELLED') {
+        applyScanResult(result);
+        await orchestrator.finalizeScanPersistence(result);
+        advanceWorkspaceState(
+          result.nodes.length > 0 ? 'READY' : prevState,
+          'Directory re-sync cancelled by user — committed results preserved.',
+          'HUMAN'
+        );
+        setScanStatus(
+          `Re-sync cancelled cleanly — ${result.nodes.length.toLocaleString()} file(s) preserved.`
+        );
+        return;
+      }
       applyScanResult(result);
+      await orchestrator.finalizeScanPersistence(result);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Folder re-sync failed.';
       advanceWorkspaceState(prevState, `Re-sync aborted safely: ${msg}`);
       setScanStatus(msg);
     } finally {
+      orchestrator.clearScanControlSignal();
       setScanning(false);
     }
-  }, [advanceWorkspaceState, applyScanResult, buildPreservedNodeMap, folderRules, savedDirHandle]);
+  }, [
+    advanceWorkspaceState,
+    applyScanResult,
+    buildPreservedNodeMap,
+    folderRules,
+    nodes,
+    organizationConfig.trashFolder,
+    savedDirHandle,
+    orchestrator,
+  ]);
 
   const handleFallbackFolderChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const fileList = e.target.files;
@@ -759,14 +992,19 @@ export default function App() {
 
   const handleSwitchVault = useCallback(async (targetVaultName: string) => {
     if (!targetVaultName || targetVaultName === UNMOUNTED_WORKSPACE) return;
-    const [saved, dirHandle] = await Promise.all([
+    const [saved, dirHandle, savedCheckpoint, savedJournal] = await Promise.all([
       loadWorkspaceState(targetVaultName),
       loadDirectoryHandle<FsHandleLike>(targetVaultName),
+      loadScanCheckpoint(targetVaultName),
+      loadOperationJournal(targetVaultName),
     ]);
     if (!saved) {
       setScanStatus(`Saved vault "${targetVaultName}" could not be loaded.`);
       return;
     }
+    const mergedJournal =
+      savedJournal.length > 0 ? savedJournal : (saved.operationJournal ?? []);
+    const nextOrgConfig = saved.organizationConfig ?? DEFAULT_ORGANIZATION_CONFIG;
     sessionFileAccessRef.current.clear();
     evolutionEnvelopeRef.current = {
       schemaVersion: saved.schemaVersion,
@@ -775,6 +1013,8 @@ export default function App() {
       scanSessions: saved.scanSessions,
       reviewTasks: saved.reviewTasks,
       operationPlans: saved.operationPlans,
+      operationJournal: mergedJournal,
+      organizationConfig: nextOrgConfig,
       auditLog: saved.auditLog,
       preservedUnknownFields: saved.preservedUnknownFields,
     };
@@ -785,6 +1025,8 @@ export default function App() {
     setRelationships(saved.relationships ?? []);
     setReviewTasks(saved.reviewTasks ?? []);
     setOperationPlans(saved.operationPlans ?? []);
+    setOperationJournal(mergedJournal);
+    setOrganizationConfig(nextOrgConfig);
     setScanSessions(saved.scanSessions ?? []);
     setAuditLog(saved.auditLog ?? []);
     setFolderRules(saved.folderRules);
@@ -798,6 +1040,14 @@ export default function App() {
     setSelectedTagFilter(null);
     setSelectedNodeId(null);
     setArcadeMode(false);
+    inspectRecoveryRef.current?.(
+      saved.workspaceName,
+      saved.scanSessions ?? [],
+      savedCheckpoint ?? saved.activeScanCheckpoint ?? null,
+      saved.operationPlans ?? [],
+      mergedJournal,
+      saved.nodes
+    );
     setScanStatus(`Mounted saved vault "${saved.workspaceName}" (${saved.nodes.length} files).`);
   }, []);
 
@@ -816,6 +1066,8 @@ export default function App() {
         setRelationships([]);
         setReviewTasks([]);
         setOperationPlans([]);
+        setOperationJournal([]);
+        setOrganizationConfig(DEFAULT_ORGANIZATION_CONFIG);
         setScanSessions([]);
         setAuditLog([]);
         setFolderRules([]);
@@ -827,12 +1079,14 @@ export default function App() {
         setSelectedNodeId(null);
         setArcadeMode(false);
         setQaOpen(false);
+        orchestrator.setRecoverableScan(null);
+        orchestrator.setInterruptedOps(null);
         setScanStatus(`Deleted saved vault "${targetVaultName}".`);
       } else {
         setScanStatus(`Removed saved vault "${targetVaultName}" from local memory.`);
       }
     },
-    [workspaceName]
+    [workspaceName, orchestrator]
   );
 
   const handleSaveSidecar = useCallback(async () => {
@@ -1268,6 +1522,8 @@ export default function App() {
       setPendingSidecar(null);
       const text = await file.text();
       const imported = parseImportedWorkspaceJson(text);
+      const nextOrgConfig = imported.organizationConfig ?? DEFAULT_ORGANIZATION_CONFIG;
+      const nextJournal = imported.operationJournal ?? [];
       evolutionEnvelopeRef.current = {
         schemaVersion: imported.schemaVersion,
         workspaceState: imported.workspaceState,
@@ -1275,6 +1531,8 @@ export default function App() {
         scanSessions: imported.scanSessions,
         reviewTasks: imported.reviewTasks,
         operationPlans: imported.operationPlans,
+        operationJournal: nextJournal,
+        organizationConfig: nextOrgConfig,
         auditLog: imported.auditLog,
         preservedUnknownFields: imported.preservedUnknownFields,
       };
@@ -1286,6 +1544,8 @@ export default function App() {
       setRelationships(imported.relationships ?? []);
       setReviewTasks(imported.reviewTasks ?? []);
       setOperationPlans(imported.operationPlans ?? []);
+      setOperationJournal(nextJournal);
+      setOrganizationConfig(nextOrgConfig);
       setScanSessions(imported.scanSessions ?? []);
       setAuditLog(imported.auditLog ?? []);
       setFolderRules(imported.folderRules);
@@ -1296,11 +1556,13 @@ export default function App() {
       setGtdFilter('ALL');
       setSelectedTagFilter(null);
       setSelectedNodeId(null);
+      orchestrator.setRecoverableScan(null);
+      orchestrator.setInterruptedOps(null);
       setScanStatus(`Imported ${imported.nodes.length} files from "${file.name}".`);
     } catch (err) {
       setScanStatus(err instanceof Error ? err.message : 'Invalid JSON file.');
     }
-  }, []);
+  }, [orchestrator]);
 
   const handleResetWorkspace = useCallback(async () => {
     sessionFileAccessRef.current.clear();
@@ -1308,6 +1570,9 @@ export default function App() {
     evolutionEnvelopeRef.current = { workspaceState: 'UNMOUNTED' };
     setSavedDirHandle(null);
     setPendingSidecar(null);
+    if (workspaceName !== UNMOUNTED_WORKSPACE) {
+      await clearScanCheckpoint(workspaceName);
+    }
     const nextRegistry = await clearWorkspaceState(
       workspaceName !== UNMOUNTED_WORKSPACE ? workspaceName : undefined
     );
@@ -1317,6 +1582,8 @@ export default function App() {
     setRelationships([]);
     setReviewTasks([]);
     setOperationPlans([]);
+    setOperationJournal([]);
+    setOrganizationConfig(DEFAULT_ORGANIZATION_CONFIG);
     setScanSessions([]);
     setAuditLog([]);
     setManualLinks([]);
@@ -1329,8 +1596,10 @@ export default function App() {
     setSelectedNodeId(null);
     setArcadeMode(false);
     setQaOpen(false);
+    orchestrator.setRecoverableScan(null);
+    orchestrator.setInterruptedOps(null);
     setScanStatus('Vault cleared. Mount a local directory to begin.');
-  }, [workspaceName]);
+  }, [workspaceName, orchestrator]);
 
   // Phase 5/6/7 Interactive Governance Handlers
   const handleAcceptRelationship = useCallback(
@@ -1478,6 +1747,12 @@ export default function App() {
   const showZeroState = hydrated && nodes.length === 0 && !arcadeMode;
   const canSaveSidecar = Boolean(
     savedDirHandle && typeof savedDirHandle.getFileHandle === 'function'
+  );
+  const hasLiveWriteHandle = Boolean(
+    savedDirHandle &&
+      typeof savedDirHandle.getFileHandle === 'function' &&
+      typeof savedDirHandle.getDirectoryHandle === 'function' &&
+      typeof savedDirHandle.removeEntry === 'function'
   );
 
   return (
@@ -1665,6 +1940,25 @@ export default function App() {
         onSaveSidecar={() => void handleSaveSidecar()}
         onApplySidecar={handleApplySidecar}
         onDismissSidecar={() => setPendingSidecar(null)}
+        onPauseScan={orchestrator.handlePauseScan}
+        onCancelScan={orchestrator.handleCancelScan}
+        recoverableScanInfo={
+          orchestrator.recoverableScan?.hasRecoverableScan
+            ? {
+                processedCount: orchestrator.recoverableScan.processedCount,
+                discoveredCount: orchestrator.recoverableScan.discoveredCount,
+                reason: orchestrator.recoverableScan.reason,
+              }
+            : null
+        }
+        onResumeScan={() => void orchestrator.handleResumeInterruptedScan()}
+        onDismissRecoverableScan={() => void orchestrator.handleDismissRecoverableScan()}
+        interruptedOpsSummary={
+          orchestrator.interruptedOps?.hasInterruptedPlans
+            ? orchestrator.interruptedOps.summary
+            : null
+        }
+        onOpenInterruptedPlans={openPlansModal}
         folders={availableFolders}
         folderScope={folderScope}
         onFolderScopeChange={setFolderScope}
@@ -1741,6 +2035,15 @@ export default function App() {
           onAcceptRelationship={handleAcceptRelationship}
           onRejectRelationship={handleRejectRelationship}
           onFocusNode={handleFocusNode}
+          organizationConfig={organizationConfig}
+          operationPlans={operationPlans}
+          hasLiveWriteHandle={hasLiveWriteHandle}
+          onOrganizeNodeToLayer={(id) => void orchestrator.handleOrganizeSingleNode(id)}
+          onRemoveFromGraphOnly={orchestrator.handleRemoveNodeFromGraph}
+          onMoveToVaultTrash={(id) => void orchestrator.handleMoveNodeToVaultTrash(id)}
+          onPermanentDeleteNode={(id, confirmed) =>
+            void orchestrator.handlePermanentlyDeleteNode(id, confirmed)
+          }
         />
       )}
 
@@ -1754,11 +2057,17 @@ export default function App() {
           initialTab={settingsTab}
           reviewTasks={activeReviewTasks}
           operationPlans={operationPlans}
+          operationJournal={operationJournal}
+          organizationConfig={organizationConfig}
+          trashedNodes={trashedNodes}
+          hasLiveWriteHandle={hasLiveWriteHandle}
+          executingPlanId={orchestrator.executingPlanId}
           scanSessions={scanSessions}
           auditLog={auditLog}
           hasMountedNodes={nodes.length > 0}
           onClose={() => setSettingsOpen(false)}
           onSaveOllama={setOllama}
+          onSaveOrganizationConfig={setOrganizationConfig}
           onDeleteFolderRule={(id) =>
             setFolderRules((prev) => prev.filter((r) => r.id !== id))
           }
@@ -1770,10 +2079,17 @@ export default function App() {
           onResolveReviewTask={handleResolveReviewTask}
           onDismissReviewTask={handleDismissReviewTask}
           onGenerateSuggestedPlan={handleGenerateSuggestedPlan}
-          onValidatePlan={handleValidatePlan}
+          onGenerateFiveLayerPlan={() => void orchestrator.handleGenerateFiveLayerPlan()}
+          onValidatePlan={(planId) => void orchestrator.handleValidatePlanLive(planId)}
           onApprovePlan={handleApprovePlan}
+          onExecutePlanInApp={(planId) => void orchestrator.handleExecutePlanInApp(planId)}
+          onRollbackPlanInApp={(planId) => void orchestrator.handleRollbackPlanInApp(planId)}
+          onReconcilePlan={(planId) => void orchestrator.handleReconcileInterruptedPlan(planId)}
           onCancelPlan={handleCancelPlan}
           onDownloadPlanScript={handleDownloadPlanScript}
+          onRestoreTrashedNode={(nodeId) =>
+            void orchestrator.handleRestoreTrashedNodePhysical(nodeId)
+          }
         />
       )}
 

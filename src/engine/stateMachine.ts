@@ -73,7 +73,7 @@ export function createAuditEvent(params: {
 export function appendAuditEvents(
   existing: AuditEvent[] | undefined,
   incoming: AuditEvent[],
-  maxEntries = 200
+  maxEntries = 300
 ): AuditEvent[] {
   const base = Array.isArray(existing) ? existing : [];
   if (incoming.length === 0) return base.slice(-maxEntries);
@@ -89,10 +89,11 @@ export const ALLOWED_WORKSPACE_TRANSITIONS: Record<
   readonly WorkspaceLifecycleState[]
 > = {
   UNMOUNTED: ['MOUNTED', 'SCANNING', 'ERROR'],
-  MOUNTED: ['SCANNING', 'READY', 'UNMOUNTED', 'ERROR'],
-  SCANNING: ['READY', 'MOUNTED', 'UNMOUNTED', 'ERROR'],
-  READY: ['SCANNING', 'MOUNTED', 'UNMOUNTED', 'ERROR'],
-  ERROR: ['UNMOUNTED', 'MOUNTED', 'SCANNING', 'READY'],
+  MOUNTED: ['SCANNING', 'PAUSED', 'READY', 'UNMOUNTED', 'ERROR'],
+  SCANNING: ['PAUSED', 'READY', 'MOUNTED', 'UNMOUNTED', 'ERROR'],
+  PAUSED: ['SCANNING', 'READY', 'MOUNTED', 'UNMOUNTED', 'ERROR'],
+  READY: ['SCANNING', 'PAUSED', 'MOUNTED', 'UNMOUNTED', 'ERROR'],
+  ERROR: ['UNMOUNTED', 'MOUNTED', 'SCANNING', 'PAUSED', 'READY'],
 };
 
 export function canTransitionWorkspace(
@@ -131,16 +132,19 @@ export function transitionWorkspaceState(
 }
 
 // ============================================================================
-// B. SCAN SESSION STATE MACHINE
+// B. SCAN SESSION STATE MACHINE (WITH INTERRUPTION & RESUME RECOVERY)
 // ============================================================================
 
 export const ALLOWED_SCAN_SESSION_TRANSITIONS: Record<
   ScanSessionState,
   readonly ScanSessionState[]
 > = {
+  CREATED: ['RUNNING', 'CANCELLED', 'FAILED'],
   QUEUED: ['RUNNING', 'CANCELLED', 'FAILED'],
-  RUNNING: ['PAUSED', 'COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED', 'CANCELLED'],
-  PAUSED: ['RUNNING', 'CANCELLED', 'FAILED'],
+  RUNNING: ['PAUSED', 'INTERRUPTED', 'COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED', 'CANCELLED'],
+  PAUSED: ['RUNNING', 'RESUMABLE', 'CANCELLED', 'FAILED'],
+  INTERRUPTED: ['RESUMABLE', 'CANCELLED', 'FAILED'],
+  RESUMABLE: ['RUNNING', 'CANCELLED', 'FAILED'],
   COMPLETED: [],
   PARTIALLY_COMPLETED: [],
   FAILED: [],
@@ -167,6 +171,7 @@ export function transitionScanSession(
       | 'skippedCount'
       | 'capped'
       | 'resumeCursor'
+      | 'checkpointId'
       | 'errorMessage'
       | 'completedAt'
     >
@@ -276,7 +281,7 @@ export const ALLOWED_RELATIONSHIP_TRANSITIONS: Record<
   NEEDS_REVIEW: ['ACCEPTED', 'REJECTED'],
   ACCEPTED: ['NEEDS_REVIEW', 'REJECTED'],
   REJECTED: ['NEEDS_REVIEW', 'ACCEPTED'],
-  MANUAL: ['REJECTED'], // Human-created manual link can be removed/rejected by human, never downgraded to PROPOSED
+  MANUAL: ['REJECTED'],
 };
 
 export function canTransitionRelationship(
@@ -327,7 +332,7 @@ export function transitionRelationshipState(
 }
 
 // ============================================================================
-// E. OPERATION PLAN STATE MACHINE (STRICT HUMAN APPROVAL BOUNDARY)
+// E. OPERATION PLAN STATE MACHINE (STRICT HUMAN APPROVAL + VERIFICATION + ROLLBACK)
 // ============================================================================
 
 export const ALLOWED_OPERATION_PLAN_TRANSITIONS: Record<
@@ -336,12 +341,17 @@ export const ALLOWED_OPERATION_PLAN_TRANSITIONS: Record<
 > = {
   DRAFT: ['VALIDATING', 'CANCELLED'],
   VALIDATING: ['READY', 'DRAFT', 'FAILED', 'CANCELLED'],
-  READY: ['APPROVED', 'DRAFT', 'CANCELLED'],
+  READY: ['AWAITING_APPROVAL', 'APPROVED', 'DRAFT', 'CANCELLED'],
+  AWAITING_APPROVAL: ['APPROVED', 'DRAFT', 'CANCELLED'],
   APPROVED: ['EXECUTING', 'CANCELLED'],
-  EXECUTING: ['COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED', 'CANCELLED'],
-  COMPLETED: [],
-  PARTIALLY_COMPLETED: [],
-  FAILED: [],
+  EXECUTING: ['VERIFYING', 'COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED', 'CANCELLED'],
+  VERIFYING: ['COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED'],
+  COMPLETED: ['ROLLING_BACK'],
+  PARTIALLY_COMPLETED: ['ROLLING_BACK'],
+  FAILED: ['ROLLING_BACK'],
+  ROLLING_BACK: ['ROLLED_BACK', 'ROLLBACK_FAILED'],
+  ROLLED_BACK: [],
+  ROLLBACK_FAILED: [],
   CANCELLED: [],
 };
 
@@ -379,6 +389,8 @@ export function transitionOperationPlanState(
     approvedAt: to === 'APPROVED' ? now : plan.approvedAt,
     approvedBy: to === 'APPROVED' ? 'HUMAN' : plan.approvedBy,
     executedAt: to === 'EXECUTING' ? now : plan.executedAt,
+    verifiedAt: to === 'COMPLETED' || to === 'PARTIALLY_COMPLETED' ? now : plan.verifiedAt,
+    rolledBackAt: to === 'ROLLED_BACK' ? now : plan.rolledBackAt,
   };
 
   if (from === to) {

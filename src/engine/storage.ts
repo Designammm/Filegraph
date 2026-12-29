@@ -1,8 +1,14 @@
 import {
   DEFAULT_GLOBAL_TAGS,
+  DEFAULT_DOMAIN_LAYER_FOLDERS,
+  DEFAULT_ORGANIZATION_CONFIG,
+  DomainLayer,
   FileNode,
   FolderRule,
   OllamaConfig,
+  OperationJournalEntry,
+  OrganizationConfig,
+  ScanCheckpoint,
   ThemeMode,
   WORKSPACE_SCHEMA_VERSION,
   WorkspacePersistedState,
@@ -19,9 +25,11 @@ import { sanitizeImportedRelationships } from './relationshipEngine';
 import { sanitizeImportedReviewTasks } from './reviewQueue';
 
 const DB_NAME = 'braun_graph_01_db';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_NAME = 'workspace';
 const HANDLE_STORE_NAME = 'handles';
+const CHECKPOINT_STORE_NAME = 'checkpoints';
+const JOURNAL_STORE_NAME = 'journal';
 
 // Legacy v1/v2.0 single-vault keys (migrated automatically on first load)
 const LEGACY_RECORD_KEY = 'active_state_v1';
@@ -35,6 +43,10 @@ const LS_REGISTRY_KEY = 'braun_graph_01_registry_v1';
 const LS_ACTIVE_VAULT_KEY = 'braun_graph_01_active_vault_v1';
 const LS_VAULT_PREFIX = 'braun_graph_01_vault_v1::';
 const LS_RECOVERY_PREFIX = 'braun_graph_01_recovery_v1::';
+const LS_CHECKPOINT_PREFIX = 'braun_graph_01_checkpoint_v1::';
+const LS_JOURNAL_PREFIX = 'braun_graph_01_journal_v1::';
+
+const MAX_JOURNAL_ENTRIES = 1000;
 
 export const UNMOUNTED_WORKSPACE = 'UNMOUNTED';
 
@@ -60,6 +72,14 @@ function handleKey(vaultName: string): string {
 
 function recoveryKey(vaultName: string): string {
   return `recovery::${vaultName}`;
+}
+
+function checkpointKey(vaultName: string): string {
+  return `checkpoint::${vaultName}`;
+}
+
+function journalKey(vaultName: string): string {
+  return `journal::${vaultName}`;
 }
 
 /**
@@ -101,6 +121,12 @@ function openDatabase(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(HANDLE_STORE_NAME)) {
         db.createObjectStore(HANDLE_STORE_NAME);
+      }
+      if (!db.objectStoreNames.contains(CHECKPOINT_STORE_NAME)) {
+        db.createObjectStore(CHECKPOINT_STORE_NAME);
+      }
+      if (!db.objectStoreNames.contains(JOURNAL_STORE_NAME)) {
+        db.createObjectStore(JOURNAL_STORE_NAME);
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -481,6 +507,444 @@ export async function clearDirectoryHandle(vaultName: string): Promise<void> {
   }
 }
 
+// ============================================================================
+// V01.16 PERSISTENT SCAN CHECKPOINTS, ATOMIC BATCH COMMIT & OPERATION JOURNAL
+// ============================================================================
+
+export type StoragePersistenceErrorCode =
+  | 'QUOTA_EXCEEDED'
+  | 'IDB_ABORT'
+  | 'STORAGE_UNAVAILABLE'
+  | 'WRITE_FAILED';
+
+export class StoragePersistenceError extends Error {
+  readonly code: StoragePersistenceErrorCode;
+  readonly causeError?: unknown;
+
+  constructor(code: StoragePersistenceErrorCode, message: string, causeError?: unknown) {
+    super(message);
+    this.name = 'StoragePersistenceError';
+    this.code = code;
+    this.causeError = causeError;
+  }
+}
+
+export function isQuotaExceededError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: string; code?: number; message?: string };
+  return (
+    e.name === 'QuotaExceededError' ||
+    e.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    e.code === 22 ||
+    e.code === 1014 ||
+    (typeof e.message === 'string' && /quota/i.test(e.message))
+  );
+}
+
+export interface AtomicScanBatchCommitInput {
+  workspaceState: WorkspacePersistedState;
+  /** Durable checkpoint to persist atomically with workspaceState, or null to clear checkpoint */
+  checkpoint: ScanCheckpoint | null;
+  /**
+   * Optional hook invoked strictly AFTER durable persistence succeeds and BEFORE
+   * returning acknowledgement to the scan loop (used for Scenario C crash tests).
+   */
+  onAfterDurableCommitBeforeAck?: () => Promise<void> | void;
+}
+
+export interface AtomicScanBatchCommitResult {
+  registry: VaultRegistryEntry[];
+  checkpoint: ScanCheckpoint | null;
+  persistedVia: 'indexeddb' | 'localstorage';
+  committedAt: number;
+}
+
+/**
+ * Atomically persists processed workspace nodes, scan session state, vault registry,
+ * and scan checkpoint together so a crash or quota error can never leave a checkpoint
+ * ahead of persisted workspace data.
+ *
+ * - In IndexedDB environments, executes a single multi-store `readwrite` transaction
+ *   across `workspace` and `checkpoints` (all-or-nothing commit or full rollback).
+ * - When IndexedDB is unavailable, performs an ordered `localStorage` commit with
+ *   best-effort rollback on failure and NEVER writes the checkpoint before workspace data.
+ * - Throws `StoragePersistenceError` explicitly on storage/quota failures.
+ */
+export async function commitScanBatchAtomically(
+  input: AtomicScanBatchCommitInput
+): Promise<AtomicScanBatchCommitResult> {
+  await ensureLegacyMigrated();
+  const committedAt = Date.now();
+  const normalized = hydrateStateDefaults({
+    ...input.workspaceState,
+    updatedAt: committedAt,
+    activeScanCheckpoint: input.checkpoint ?? undefined,
+  });
+
+  if (!normalized.workspaceName || normalized.workspaceName === UNMOUNTED_WORKSPACE) {
+    throw new StoragePersistenceError(
+      'WRITE_FAILED',
+      'Cannot commit scan batch for an unmounted workspace.'
+    );
+  }
+
+  const currentRegistry = await readRegistryRaw();
+  const nextRegistry = upsertRegistry(currentRegistry, {
+    name: normalized.workspaceName,
+    updatedAt: committedAt,
+    fileCount: normalized.nodes.length,
+  });
+
+  const wsKey = workspaceKey(normalized.workspaceName);
+  const ckptKey = checkpointKey(normalized.workspaceName);
+
+  // 1. Primary path: single multi-store IndexedDB transaction (strictly atomic)
+  let idbUnavailable = typeof indexedDB === 'undefined';
+  if (!idbUnavailable) {
+    let db: IDBDatabase | null = null;
+    try {
+      db = await openDatabase();
+    } catch {
+      idbUnavailable = true;
+    }
+
+    if (db) {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          const tx = db!.transaction([STORE_NAME, CHECKPOINT_STORE_NAME], 'readwrite');
+          const wsStore = tx.objectStore(STORE_NAME);
+          const ckptStore = tx.objectStore(CHECKPOINT_STORE_NAME);
+
+          wsStore.put(normalized, wsKey);
+          wsStore.put(nextRegistry, VAULT_REGISTRY_KEY);
+          wsStore.put(normalized.workspaceName, ACTIVE_VAULT_KEY);
+
+          if (input.checkpoint) {
+            ckptStore.put(input.checkpoint, ckptKey);
+          } else {
+            ckptStore.delete(ckptKey);
+          }
+
+          tx.oncomplete = () => resolve();
+          tx.onabort = () =>
+            reject(tx.error || new Error('IndexedDB batch commit transaction aborted.'));
+          tx.onerror = () =>
+            reject(tx.error || new Error('IndexedDB batch commit transaction failed.'));
+        });
+      } catch (err) {
+        const code: StoragePersistenceErrorCode = isQuotaExceededError(err)
+          ? 'QUOTA_EXCEEDED'
+          : 'IDB_ABORT';
+        const msg =
+          code === 'QUOTA_EXCEEDED'
+            ? 'Browser storage quota exceeded during atomic scan batch commit.'
+            : err instanceof Error
+              ? err.message
+              : 'IndexedDB atomic batch commit aborted.';
+        throw new StoragePersistenceError(code, msg, err);
+      } finally {
+        db.close();
+      }
+
+      // Best-effort localStorage mirror after IDB durability is already guaranteed
+      try {
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem(
+            `${LS_VAULT_PREFIX}${normalized.workspaceName}`,
+            JSON.stringify(normalized)
+          );
+          if (input.checkpoint) {
+            localStorage.setItem(
+              `${LS_CHECKPOINT_PREFIX}${normalized.workspaceName}`,
+              JSON.stringify(input.checkpoint)
+            );
+          } else {
+            localStorage.removeItem(`${LS_CHECKPOINT_PREFIX}${normalized.workspaceName}`);
+          }
+          localStorage.setItem(LS_REGISTRY_KEY, JSON.stringify(nextRegistry));
+          localStorage.setItem(LS_ACTIVE_VAULT_KEY, normalized.workspaceName);
+        }
+      } catch {
+        // IndexedDB transaction already durably committed; ignore mirror quota failure
+      }
+
+      if (input.onAfterDurableCommitBeforeAck) {
+        await input.onAfterDurableCommitBeforeAck();
+      }
+
+      return {
+        registry: nextRegistry,
+        checkpoint: input.checkpoint,
+        persistedVia: 'indexeddb',
+        committedAt,
+      };
+    }
+  }
+
+  // 2. Fallback path (e.g. Node/sandboxed runtime without IndexedDB): strict ordered localStorage commit with rollback
+  if (typeof localStorage === 'undefined') {
+    throw new StoragePersistenceError(
+      'STORAGE_UNAVAILABLE',
+      'No durable storage backend (IndexedDB or localStorage) is available to commit scan batch.'
+    );
+  }
+
+  const lsVaultKey = `${LS_VAULT_PREFIX}${normalized.workspaceName}`;
+  const lsCkptKey = `${LS_CHECKPOINT_PREFIX}${normalized.workspaceName}`;
+  const prevVault = localStorage.getItem(lsVaultKey);
+  const prevCkpt = localStorage.getItem(lsCkptKey);
+  const prevReg = localStorage.getItem(LS_REGISTRY_KEY);
+  const prevActive = localStorage.getItem(LS_ACTIVE_VAULT_KEY);
+
+  try {
+    // Write workspace payload (with embedded activeScanCheckpoint) FIRST
+    localStorage.setItem(lsVaultKey, JSON.stringify(normalized));
+    // Only update dedicated checkpoint key AFTER workspace payload succeeded
+    if (input.checkpoint) {
+      localStorage.setItem(lsCkptKey, JSON.stringify(input.checkpoint));
+    } else {
+      localStorage.removeItem(lsCkptKey);
+    }
+    localStorage.setItem(LS_REGISTRY_KEY, JSON.stringify(nextRegistry));
+    localStorage.setItem(LS_ACTIVE_VAULT_KEY, normalized.workspaceName);
+  } catch (err) {
+    // Roll back partial localStorage writes so workspace + checkpoint remain consistent
+    try {
+      if (prevVault === null) localStorage.removeItem(lsVaultKey);
+      else localStorage.setItem(lsVaultKey, prevVault);
+      if (prevCkpt === null) localStorage.removeItem(lsCkptKey);
+      else localStorage.setItem(lsCkptKey, prevCkpt);
+      if (prevReg === null) localStorage.removeItem(LS_REGISTRY_KEY);
+      else localStorage.setItem(LS_REGISTRY_KEY, prevReg);
+      if (prevActive === null) localStorage.removeItem(LS_ACTIVE_VAULT_KEY);
+      else localStorage.setItem(LS_ACTIVE_VAULT_KEY, prevActive);
+    } catch {
+      // Best-effort rollback if quota prevented restore
+    }
+
+    const code: StoragePersistenceErrorCode = isQuotaExceededError(err)
+      ? 'QUOTA_EXCEEDED'
+      : 'WRITE_FAILED';
+    const msg =
+      code === 'QUOTA_EXCEEDED'
+        ? 'Storage quota exceeded while committing scan batch.'
+        : err instanceof Error
+          ? err.message
+          : 'Failed to persist scan batch to storage.';
+    throw new StoragePersistenceError(code, msg, err);
+  }
+
+  if (input.onAfterDurableCommitBeforeAck) {
+    await input.onAfterDurableCommitBeforeAck();
+  }
+
+  return {
+    registry: nextRegistry,
+    checkpoint: input.checkpoint,
+    persistedVia: 'localstorage',
+    committedAt,
+  };
+}
+
+export async function saveScanCheckpoint(checkpoint: ScanCheckpoint): Promise<void> {
+  if (!checkpoint.workspaceName || checkpoint.workspaceName === UNMOUNTED_WORKSPACE) return;
+  let persisted = false;
+  let lastError: unknown = null;
+
+  try {
+    await idbPut(CHECKPOINT_STORE_NAME, checkpointKey(checkpoint.workspaceName), checkpoint);
+    persisted = true;
+  } catch (err) {
+    lastError = err;
+  }
+
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(
+        `${LS_CHECKPOINT_PREFIX}${checkpoint.workspaceName}`,
+        JSON.stringify(checkpoint)
+      );
+      persisted = true;
+    }
+  } catch (err) {
+    if (!persisted) {
+      lastError = err;
+    }
+  }
+
+  if (!persisted) {
+    const code: StoragePersistenceErrorCode = isQuotaExceededError(lastError)
+      ? 'QUOTA_EXCEEDED'
+      : 'WRITE_FAILED';
+    throw new StoragePersistenceError(
+      code,
+      lastError instanceof Error ? lastError.message : 'Failed to save scan checkpoint.',
+      lastError
+    );
+  }
+}
+
+export async function loadScanCheckpoint(vaultName: string): Promise<ScanCheckpoint | null> {
+  if (!vaultName || vaultName === UNMOUNTED_WORKSPACE) return null;
+  try {
+    const idbVal = await idbGet<ScanCheckpoint>(CHECKPOINT_STORE_NAME, checkpointKey(vaultName));
+    if (idbVal && typeof idbVal.sessionId === 'string') {
+      return idbVal;
+    }
+  } catch {
+    // fallback to localStorage
+  }
+  try {
+    const raw = localStorage.getItem(`${LS_CHECKPOINT_PREFIX}${vaultName}`);
+    if (raw) {
+      const parsed = JSON.parse(raw) as ScanCheckpoint;
+      if (parsed && typeof parsed.sessionId === 'string') return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+export async function clearScanCheckpoint(vaultName: string): Promise<void> {
+  if (!vaultName || vaultName === UNMOUNTED_WORKSPACE) return;
+  try {
+    await idbDelete(CHECKPOINT_STORE_NAME, checkpointKey(vaultName));
+  } catch {
+    // ignore
+  }
+  try {
+    localStorage.removeItem(`${LS_CHECKPOINT_PREFIX}${vaultName}`);
+  } catch {
+    // ignore
+  }
+}
+
+export async function loadOperationJournal(vaultName: string): Promise<OperationJournalEntry[]> {
+  if (!vaultName || vaultName === UNMOUNTED_WORKSPACE) return [];
+  try {
+    const idbVal = await idbGet<OperationJournalEntry[]>(JOURNAL_STORE_NAME, journalKey(vaultName));
+    if (Array.isArray(idbVal)) return idbVal;
+  } catch {
+    // fallback to localStorage
+  }
+  try {
+    const raw = localStorage.getItem(`${LS_JOURNAL_PREFIX}${vaultName}`);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed as OperationJournalEntry[];
+    }
+  } catch {
+    // ignore
+  }
+  return [];
+}
+
+export async function saveOperationJournal(
+  vaultName: string,
+  entries: OperationJournalEntry[]
+): Promise<void> {
+  if (!vaultName || vaultName === UNMOUNTED_WORKSPACE) return;
+  const bounded = entries.slice(-MAX_JOURNAL_ENTRIES);
+  try {
+    await idbPut(JOURNAL_STORE_NAME, journalKey(vaultName), bounded);
+  } catch {
+    // ignore
+  }
+  try {
+    localStorage.setItem(`${LS_JOURNAL_PREFIX}${vaultName}`, JSON.stringify(bounded));
+  } catch {
+    // ignore quota errors
+  }
+}
+
+export async function appendOperationJournalEntries(
+  vaultName: string,
+  entries: OperationJournalEntry[]
+): Promise<OperationJournalEntry[]> {
+  if (!vaultName || vaultName === UNMOUNTED_WORKSPACE) return [];
+  const existing = await loadOperationJournal(vaultName);
+  const byId = new Map<string, OperationJournalEntry>();
+  for (const e of existing) byId.set(e.id, e);
+  for (const e of entries) byId.set(e.id, e);
+  const merged = Array.from(byId.values())
+    .sort((a, b) => a.startedAt - b.startedAt)
+    .slice(-MAX_JOURNAL_ENTRIES);
+  await saveOperationJournal(vaultName, merged);
+  return merged;
+}
+
+export async function clearOperationJournal(vaultName: string): Promise<void> {
+  if (!vaultName || vaultName === UNMOUNTED_WORKSPACE) return;
+  try {
+    await idbDelete(JOURNAL_STORE_NAME, journalKey(vaultName));
+  } catch {
+    // ignore
+  }
+  try {
+    localStorage.removeItem(`${LS_JOURNAL_PREFIX}${vaultName}`);
+  } catch {
+    // ignore
+  }
+}
+
+function sanitizeSafeSubpath(raw: unknown, fallback: string, allowEmpty = false): string {
+  if (typeof raw !== 'string') return fallback;
+  const cleaned = sanitizeShortText(raw, 120).replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!cleaned) return allowEmpty ? '' : fallback;
+  if (
+    cleaned.includes('..') ||
+    cleaned.includes('//') ||
+    /^[a-zA-Z]:/.test(cleaned) ||
+    /[<>:"|?*]/.test(cleaned)
+  ) {
+    return fallback;
+  }
+  return cleaned;
+}
+
+export function sanitizeOrganizationConfig(
+  raw: unknown,
+  options?: { forceAutoOff?: boolean }
+): OrganizationConfig {
+  const src = raw && typeof raw === 'object' ? (raw as Partial<OrganizationConfig>) : {};
+  const rawFolders =
+    src.layerFolders && typeof src.layerFolders === 'object'
+      ? (src.layerFolders as Partial<Record<DomainLayer, unknown>>)
+      : {};
+
+  const layers: DomainLayer[] = [
+    'FILES_ASSETS',
+    'KNOWLEDGE',
+    'TASKS_PROJECTS',
+    'TOOLS_SYSTEMS',
+    'ARCHIVE_BACKUP',
+  ];
+  const layerFolders = { ...DEFAULT_DOMAIN_LAYER_FOLDERS };
+  for (const layer of layers) {
+    layerFolders[layer] = sanitizeSafeSubpath(
+      rawFolders[layer],
+      DEFAULT_DOMAIN_LAYER_FOLDERS[layer],
+      false
+    );
+  }
+
+  return {
+    organizationRootSubpath: sanitizeSafeSubpath(
+      src.organizationRootSubpath,
+      DEFAULT_ORGANIZATION_CONFIG.organizationRootSubpath,
+      true
+    ),
+    layerFolders,
+    trashFolder: sanitizeSafeSubpath(src.trashFolder, DEFAULT_ORGANIZATION_CONFIG.trashFolder, false),
+    autoOrganizeEnabled: options?.forceAutoOff ? false : Boolean(src.autoOrganizeEnabled),
+    requireApprovalForAutoOrganize:
+      src.requireApprovalForAutoOrganize === undefined
+        ? true
+        : Boolean(src.requireApprovalForAutoOrganize),
+  };
+}
+
 export async function saveWorkspaceState(
   state: WorkspacePersistedState
 ): Promise<VaultRegistryEntry[]> {
@@ -574,6 +1038,8 @@ export async function deleteVault(vaultName: string): Promise<VaultRegistryEntry
   }
   await clearDirectoryHandle(target);
   await deleteMigrationRecoverySnapshot(target);
+  await clearScanCheckpoint(target);
+  await clearOperationJournal(target);
 
   const current = await readRegistryRaw();
   const next = current.filter((v) => v.name !== target);
@@ -651,6 +1117,11 @@ export function hydrateStateDefaults(
     reviewTasks: Array.isArray(input.reviewTasks) ? input.reviewTasks : [],
     operationPlans: Array.isArray(input.operationPlans) ? input.operationPlans : [],
     auditLog: Array.isArray(input.auditLog) ? input.auditLog.slice(-200) : [],
+    operationJournal: Array.isArray(input.operationJournal)
+      ? input.operationJournal.slice(-MAX_JOURNAL_ENTRIES)
+      : [],
+    organizationConfig: sanitizeOrganizationConfig(input.organizationConfig),
+    ...(input.activeScanCheckpoint ? { activeScanCheckpoint: input.activeScanCheckpoint } : {}),
     ...(input.preservedUnknownFields && Object.keys(input.preservedUnknownFields).length > 0
       ? { preservedUnknownFields: input.preservedUnknownFields }
       : {}),
@@ -800,6 +1271,9 @@ export function parseImportedWorkspaceJson(text: string): WorkspacePersistedStat
     relationships: sanitizedRelationships,
     reviewTasks: sanitizedReviewTasks,
     operationPlans: sanitizedOperationPlans,
+    organizationConfig: sanitizeOrganizationConfig(migrated.organizationConfig, {
+      forceAutoOff: true,
+    }),
     ollama: {
       // Never auto-enable local AI endpoints from untrusted imported JSON
       enabled: false,
@@ -808,9 +1282,13 @@ export function parseImportedWorkspaceJson(text: string): WorkspacePersistedStat
     },
   });
 
-  // Explicitly ensure imported configs never auto-enable Ollama
+  // Explicitly ensure imported configs never auto-enable Ollama or autoOrganizeEnabled
   return {
     ...hydrated,
+    organizationConfig: {
+      ...(hydrated.organizationConfig ?? DEFAULT_ORGANIZATION_CONFIG),
+      autoOrganizeEnabled: false,
+    },
     ollama: {
       ...hydrated.ollama,
       enabled: false,

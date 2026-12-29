@@ -1,12 +1,16 @@
 import {
   AuditEvent,
   DecisionActor,
+  DEFAULT_ORGANIZATION_CONFIG,
   FileNode,
   OperationItem,
   OperationItemStatus,
   OperationItemType,
+  OperationJournalEntry,
   OperationPlan,
   OperationPlanState,
+  OperationResult,
+  OrganizationConfig,
   SemanticRelationship,
 } from '../types/graph';
 import { SIDECAR_FILENAME } from './processPipeline';
@@ -130,6 +134,10 @@ export function createOperationPlan(params: {
     sourcePath?: string;
     destinationPath: string;
     reason: string;
+    targetAssetId?: string;
+    targetFingerprint?: string;
+    targetDomainLayer?: FileNode['domainLayer'];
+    confirmedIrreversible?: boolean;
   }>;
   summary?: string;
   now?: number;
@@ -145,6 +153,10 @@ export function createOperationPlan(params: {
     destinationPath: item.destinationPath,
     status: 'PENDING',
     reason: sanitizeShortText(item.reason, 180) || item.type,
+    ...(item.targetAssetId ? { targetAssetId: item.targetAssetId } : {}),
+    ...(item.targetFingerprint ? { targetFingerprint: item.targetFingerprint } : {}),
+    ...(item.targetDomainLayer ? { targetDomainLayer: item.targetDomainLayer } : {}),
+    ...(item.confirmedIrreversible ? { confirmedIrreversible: true } : {}),
   }));
 
   const plan: OperationPlan = {
@@ -168,6 +180,191 @@ export function createOperationPlan(params: {
   });
 
   return { plan, auditEvent };
+}
+
+/**
+ * Generates a physical Five-Layer organization plan mapping each eligible FileNode
+ * into its configured `OrganizationConfig.layerFolders[node.domainLayer]`.
+ *
+ * - Strictly separates DomainLayer physical placement from PARA/GTD metadata.
+ * - Skips files already physically located inside their target layer folder.
+ * - Disambiguates colliding filenames deterministically so no silent overwrite occurs.
+ */
+export function buildFiveLayerOrganizationPlan(
+  workspaceName: string,
+  nodes: FileNode[],
+  orgConfig: OrganizationConfig = DEFAULT_ORGANIZATION_CONFIG,
+  options?: {
+    targetNodeIds?: Set<string>;
+    title?: string;
+    onlyConfidentOrVerified?: boolean;
+    now?: number;
+  }
+): {
+  plan: OperationPlan;
+  skippedAlreadyOrganizedCount: number;
+  auditEvent: AuditEvent;
+} {
+  const rootSub = orgConfig.organizationRootSubpath.trim().replace(/^\/+|\/+$/g, '');
+  const existingPathsLower = new Set(
+    nodes.map((n) => n.relativePath.replace(/\\/g, '/').toLowerCase())
+  );
+  const plannedDestsLower = new Set<string>();
+  const proposedItems: Array<{
+    type: OperationItemType;
+    sourcePath?: string;
+    destinationPath: string;
+    reason: string;
+    targetAssetId?: string;
+    targetFingerprint?: string;
+    targetDomainLayer?: FileNode['domainLayer'];
+  }> = [];
+
+  let skippedAlreadyOrganizedCount = 0;
+
+  const claimNonCollidingDest = (desired: string): string => {
+    const isOccupied = (candidate: string) => {
+      const low = candidate.toLowerCase();
+      return plannedDestsLower.has(low) || existingPathsLower.has(low);
+    };
+    if (!isOccupied(desired)) {
+      plannedDestsLower.add(desired.toLowerCase());
+      return desired;
+    }
+    const dotIdx = desired.lastIndexOf('.');
+    const slashIdx = desired.lastIndexOf('/');
+    const hasExt = dotIdx > slashIdx;
+    const base = hasExt ? desired.slice(0, dotIdx) : desired;
+    const ext = hasExt ? desired.slice(dotIdx) : '';
+    let counter = 2;
+    let candidate = `${base}_${counter}${ext}`;
+    while (isOccupied(candidate) && counter < 999) {
+      counter++;
+      candidate = `${base}_${counter}${ext}`;
+    }
+    plannedDestsLower.add(candidate.toLowerCase());
+    return candidate;
+  };
+
+  for (const node of nodes) {
+    if (node.trashed) continue;
+    if (options?.targetNodeIds && !options.targetNodeIds.has(node.id)) continue;
+    if (
+      options?.onlyConfidentOrVerified &&
+      !node.verified &&
+      !node.locked &&
+      node.confidence < 0.65
+    ) {
+      continue;
+    }
+
+    const layerFolder =
+      orgConfig.layerFolders[node.domainLayer] ||
+      DEFAULT_ORGANIZATION_CONFIG.layerFolders[node.domainLayer];
+    const targetDir = rootSub ? `${rootSub}/${layerFolder}` : layerFolder;
+    const relNorm = node.relativePath.replace(/\\/g, '/');
+
+    if (relNorm.toLowerCase().startsWith(`${targetDir.toLowerCase()}/`)) {
+      skippedAlreadyOrganizedCount++;
+      continue;
+    }
+
+    const desiredDest = `${targetDir}/${node.name}`;
+    const dest = claimNonCollidingDest(desiredDest);
+    proposedItems.push({
+      type: 'MOVE',
+      sourcePath: relNorm,
+      destinationPath: dest,
+      reason: `Organize "${node.name}" into ${node.domainLayer} layer folder (${targetDir}).`,
+      targetAssetId: node.assetId,
+      targetFingerprint: node.fingerprint,
+      targetDomainLayer: node.domainLayer,
+    });
+  }
+
+  const created = createOperationPlan({
+    workspaceName,
+    title:
+      options?.title ??
+      `Five-Layer Physical Organization (${proposedItems.length} move${proposedItems.length === 1 ? '' : 's'})`,
+    items: proposedItems,
+    summary: `Maps ${proposedItems.length} file(s) to their configured 5-layer destination folders (${skippedAlreadyOrganizedCount} already organized).`,
+    now: options?.now,
+  });
+
+  return {
+    plan: created.plan,
+    skippedAlreadyOrganizedCount,
+    auditEvent: created.auditEvent,
+  };
+}
+
+/**
+ * Builds a reversible physical Vault Trash plan moving a file into `<trashFolder>/<stamp>_<seq>/<relativePath>`.
+ * Honestly scoped to workspace Vault Trash (`.braun-trash`), NOT the OS Recycle Bin.
+ */
+export function buildTrashOperationPlan(
+  workspaceName: string,
+  node: FileNode,
+  orgConfig: OrganizationConfig = DEFAULT_ORGANIZATION_CONFIG,
+  options?: { now?: number }
+): { plan: OperationPlan; auditEvent: AuditEvent } {
+  const now = options?.now ?? Date.now();
+  const trashRoot = (orgConfig.trashFolder || '.braun-trash').replace(/^\/+|\/+$/g, '');
+  const cleanRel = node.relativePath.replace(/\\/g, '/');
+  const stamp = `${now}`;
+  const dest = `${trashRoot}/${stamp}/${cleanRel}`;
+
+  return createOperationPlan({
+    workspaceName,
+    title: `Move to Vault Trash: ${node.name}`,
+    items: [
+      {
+        type: 'TRASH',
+        sourcePath: cleanRel,
+        destinationPath: dest,
+        reason: `Move "${node.name}" to reversible Workspace Vault Trash (${trashRoot}).`,
+        targetAssetId: node.assetId,
+        targetFingerprint: node.fingerprint,
+        targetDomainLayer: node.domainLayer,
+      },
+    ],
+    summary: `Reversible physical move into ${trashRoot} (browser API cannot access OS Recycle Bin).`,
+    now,
+  });
+}
+
+/**
+ * Builds an irreversible permanent-deletion plan. Execution is strictly blocked unless
+ * `confirmedIrreversible === true` AND explicit human plan approval is recorded.
+ */
+export function buildPermanentDeletePlan(
+  workspaceName: string,
+  node: FileNode,
+  confirmedIrreversible: boolean,
+  options?: { now?: number }
+): { plan: OperationPlan; auditEvent: AuditEvent } {
+  const now = options?.now ?? Date.now();
+  const cleanRel = node.relativePath.replace(/\\/g, '/');
+
+  return createOperationPlan({
+    workspaceName,
+    title: `Permanent Delete: ${node.name}`,
+    items: [
+      {
+        type: 'DELETE_PERMANENT',
+        sourcePath: cleanRel,
+        destinationPath: cleanRel,
+        reason: `IRREVERSIBLE permanent deletion of "${cleanRel}" from disk.`,
+        targetAssetId: node.assetId,
+        targetFingerprint: node.fingerprint,
+        targetDomainLayer: node.domainLayer,
+        confirmedIrreversible,
+      },
+    ],
+    summary: 'Irreversible physical deletion (rollback impossible once executed).',
+    now,
+  });
 }
 
 /**
@@ -367,10 +564,13 @@ export function validateOperationPlan(
       }
     }
 
-    if (destCheck.valid && destCheck.normalized) {
+    if (destCheck.valid && destCheck.normalized && item.type !== 'DELETE_PERMANENT') {
       const destLower = destCheck.normalized.toLowerCase();
       if (normalizedSource && normalizedSource.toLowerCase() === destLower) {
         conflicts.push('Destination path is identical to source path (no-op).');
+      }
+      if (normalizedSource && destLower.startsWith(`${normalizedSource.toLowerCase()}/`)) {
+        conflicts.push('Destination cannot be placed inside its own source path.');
       }
       if (symlinkLower.has(destLower)) {
         conflicts.push(`Destination "${destCheck.normalized}" targets a symlink (blocked for safety).`);
@@ -385,6 +585,10 @@ export function validateOperationPlan(
       claimedDestinations.add(destLower);
     }
 
+    if (item.type === 'DELETE_PERMANENT' && !item.confirmedIrreversible) {
+      conflicts.push('Permanent deletion requires explicit irreversible confirmation.');
+    }
+
     if (conflicts.length > 0) {
       conflictCount++;
       return {
@@ -396,11 +600,15 @@ export function validateOperationPlan(
 
     const cleanDest = destCheck.normalized!;
     const rollbackHint =
-      item.type === 'CREATE_FOLDER'
-        ? `Remove empty folder "${cleanDest}"`
-        : item.type === 'COPY'
-          ? `Remove copied file "${cleanDest}"`
-          : `Move "${cleanDest}" back to "${normalizedSource}"`;
+      item.type === 'DELETE_PERMANENT'
+        ? 'Irreversible deletion — rollback not possible'
+        : item.type === 'CREATE_FOLDER'
+          ? `Remove empty folder "${cleanDest}"`
+          : item.type === 'COPY'
+            ? `Remove copied file "${cleanDest}"`
+            : item.type === 'TRASH'
+              ? `Restore "${cleanDest}" back to "${normalizedSource}"`
+              : `Move "${cleanDest}" back to "${normalizedSource}"`;
 
     return {
       ...item,
@@ -438,6 +646,16 @@ export function validateOperationPlan(
 // ============================================================================
 // 4. EXPLICIT HUMAN APPROVAL GATE & SAFE EXECUTION / ROLLBACK ENGINE
 // ============================================================================
+
+export function submitPlanForApproval(
+  plan: OperationPlan,
+  options?: { now?: number }
+): { plan: OperationPlan; auditEvent: AuditEvent | null } {
+  return transitionOperationPlanState(plan, 'AWAITING_APPROVAL', {
+    actor: 'SYSTEM',
+    now: options?.now,
+  });
+}
 
 export function approveOperationPlan(
   plan: OperationPlan,
@@ -486,7 +704,7 @@ export interface RollbackRecord {
 }
 
 export interface OperationExecutor {
-  executeItem: (item: OperationItem) => Promise<void>;
+  executeItem: (item: OperationItem) => Promise<void | OperationResult>;
   rollbackItem?: (record: RollbackRecord) => Promise<void>;
 }
 
@@ -495,18 +713,21 @@ export interface OperationExecutionResult {
   succeededCount: number;
   failedCount: number;
   rollbackLog: RollbackRecord[];
+  results: OperationResult[];
+  journalEntries: OperationJournalEntry[];
   auditEvents: AuditEvent[];
 }
 
 /**
  * Executes an OperationPlan ONLY if it has passed explicit HUMAN approval
- * (`state === 'APPROVED' && approvedBy === 'HUMAN'`). Isolates per-item failures
- * and records an ordered rollback log for every executed item.
+ * (`state === 'APPROVED' && approvedBy === 'HUMAN'`). Isolates per-item failures,
+ * transitions through `EXECUTING -> VERIFYING -> terminal`, and records an ordered
+ * rollback log + persistent OperationJournalEntry list for every executed item.
  */
 export async function executeOperationPlan(
   plan: OperationPlan,
   executor: OperationExecutor,
-  options?: { now?: number }
+  options?: { now?: number; onJournalEntry?: (entry: OperationJournalEntry) => Promise<void> | void }
 ): Promise<OperationExecutionResult> {
   if (plan.state !== 'APPROVED' || plan.approvedBy !== 'HUMAN') {
     throw new InvalidStateTransitionError(
@@ -519,6 +740,8 @@ export async function executeOperationPlan(
   const now = options?.now ?? Date.now();
   const auditEvents: AuditEvent[] = [];
   const rollbackLog: RollbackRecord[] = [];
+  const results: OperationResult[] = [];
+  const journalEntries: OperationJournalEntry[] = [];
 
   const startRes = transitionOperationPlanState(plan, 'EXECUTING', {
     actor: 'HUMAN',
@@ -536,29 +759,114 @@ export async function executeOperationPlan(
       continue;
     }
 
+    const itemStartedAt = Date.now();
     try {
-      await executor.executeItem(item);
+      const execOut = await executor.executeItem(item);
       succeededCount++;
       const execTs = Date.now();
-      rollbackLog.push({
+      const verified = Boolean(execOut && execOut.verified);
+      const itemStatus: OperationItemStatus = verified ? 'VERIFIED' : 'EXECUTED';
+      const rollbackPossible =
+        item.type === 'DELETE_PERMANENT'
+          ? false
+          : execOut
+            ? execOut.rollbackPossible
+            : true;
+
+      if (rollbackPossible) {
+        rollbackLog.push({
+          itemId: item.id,
+          type: item.type,
+          sourcePath: item.sourcePath,
+          destinationPath: item.destinationPath,
+          executedAt: execTs,
+        });
+      }
+
+      const opResult: OperationResult = execOut ?? {
         itemId: item.id,
         type: item.type,
         sourcePath: item.sourcePath,
         destinationPath: item.destinationPath,
-        executedAt: execTs,
-      });
+        status: itemStatus,
+        verified,
+        rollbackPossible,
+        timestamp: execTs,
+      };
+      results.push(opResult);
+
+      const journalEntry: OperationJournalEntry = {
+        id: `jrn-${plan.id}-${item.id}`,
+        planId: plan.id,
+        workspaceName: plan.workspaceName,
+        itemId: item.id,
+        type: item.type,
+        sourcePath: item.sourcePath,
+        destinationPath: item.destinationPath,
+        originalAssetId: item.targetAssetId,
+        originalFingerprint: item.targetFingerprint ?? opResult.verifiedFingerprint,
+        status: itemStatus,
+        verified,
+        rollbackPossible,
+        rollbackHint: item.rollbackHint,
+        startedAt: itemStartedAt,
+        completedAt: execTs,
+        verifiedAt: verified ? execTs : undefined,
+      };
+      journalEntries.push(journalEntry);
+      if (options?.onJournalEntry) {
+        await options.onJournalEntry(journalEntry);
+      }
+
       updatedItems.push({
         ...item,
-        status: 'EXECUTED',
+        status: itemStatus,
         errorMessage: undefined,
       });
     } catch (err) {
       failedCount++;
       const msg = err instanceof Error ? err.message : 'Operation execution failed';
+      const cleanMsg = sanitizeShortText(msg, 160);
+      const failTs = Date.now();
+
+      results.push({
+        itemId: item.id,
+        type: item.type,
+        sourcePath: item.sourcePath,
+        destinationPath: item.destinationPath,
+        status: 'FAILED',
+        verified: false,
+        rollbackPossible: false,
+        errorMessage: cleanMsg,
+        timestamp: failTs,
+      });
+
+      const failJournal: OperationJournalEntry = {
+        id: `jrn-${plan.id}-${item.id}`,
+        planId: plan.id,
+        workspaceName: plan.workspaceName,
+        itemId: item.id,
+        type: item.type,
+        sourcePath: item.sourcePath,
+        destinationPath: item.destinationPath,
+        originalAssetId: item.targetAssetId,
+        originalFingerprint: item.targetFingerprint,
+        status: 'FAILED',
+        verified: false,
+        rollbackPossible: false,
+        errorMessage: cleanMsg,
+        startedAt: itemStartedAt,
+        completedAt: failTs,
+      };
+      journalEntries.push(failJournal);
+      if (options?.onJournalEntry) {
+        await options.onJournalEntry(failJournal);
+      }
+
       updatedItems.push({
         ...item,
         status: 'FAILED',
-        errorMessage: sanitizeShortText(msg, 160),
+        errorMessage: cleanMsg,
       });
       auditEvents.push(
         createAuditEvent({
@@ -572,6 +880,14 @@ export async function executeOperationPlan(
     }
   }
 
+  // Pass through VERIFYING before settling to terminal state
+  const verifyRes = transitionOperationPlanState(
+    { ...startRes.plan, items: updatedItems },
+    'VERIFYING',
+    { actor: 'SYSTEM' }
+  );
+  if (verifyRes.auditEvent) auditEvents.push(verifyRes.auditEvent);
+
   const terminalState: OperationPlanState =
     failedCount === 0
       ? 'COMPLETED'
@@ -579,14 +895,10 @@ export async function executeOperationPlan(
         ? 'PARTIALLY_COMPLETED'
         : 'FAILED';
 
-  const endRes = transitionOperationPlanState(
-    { ...startRes.plan, items: updatedItems },
-    terminalState,
-    {
-      actor: 'SYSTEM',
-      detail: `Operation plan "${plan.title}" finished ${terminalState} (${succeededCount} executed, ${failedCount} failed).`,
-    }
-  );
+  const endRes = transitionOperationPlanState(verifyRes.plan, terminalState, {
+    actor: 'SYSTEM',
+    detail: `Operation plan "${plan.title}" finished ${terminalState} (${succeededCount} executed, ${failedCount} failed).`,
+  });
   if (endRes.auditEvent) auditEvents.push(endRes.auditEvent);
 
   return {
@@ -594,29 +906,47 @@ export async function executeOperationPlan(
     succeededCount,
     failedCount,
     rollbackLog,
+    results,
+    journalEntries,
     auditEvents,
   };
 }
 
 /**
- * Rolls back executed items in strict reverse (LIFO) order and records audit events.
+ * Rolls back executed items in strict reverse (LIFO) order, transitions the plan
+ * through `ROLLING_BACK -> ROLLED_BACK / ROLLBACK_FAILED`, and preserves journal entries
+ * whenever any rollback fails (e.g. destination occupied collision).
  */
 export async function rollbackExecutedOperationPlan(
   plan: OperationPlan,
   rollbackLog: RollbackRecord[],
-  executor: Pick<OperationExecutor, 'rollbackItem'>
+  executor: Pick<OperationExecutor, 'rollbackItem'>,
+  existingJournal: OperationJournalEntry[] = []
 ): Promise<{
   plan: OperationPlan;
   rolledBackCount: number;
   failedRollbackCount: number;
+  updatedJournal: OperationJournalEntry[];
   auditEvents: AuditEvent[];
 }> {
   if (typeof executor.rollbackItem !== 'function') {
     throw new Error('Executor does not provide a rollbackItem handler.');
   }
 
-  const rolledBackIds = new Set<string>();
   const auditEvents: AuditEvent[] = [];
+  let workingPlan = plan;
+  if (
+    plan.state === 'COMPLETED' ||
+    plan.state === 'PARTIALLY_COMPLETED' ||
+    plan.state === 'FAILED'
+  ) {
+    const startRb = transitionOperationPlanState(plan, 'ROLLING_BACK', { actor: 'HUMAN' });
+    workingPlan = startRb.plan;
+    if (startRb.auditEvent) auditEvents.push(startRb.auditEvent);
+  }
+
+  const rolledBackIds = new Set<string>();
+  const failedRollbackErrors = new Map<string, string>();
   let rolledBackCount = 0;
   let failedRollbackCount = 0;
 
@@ -629,36 +959,83 @@ export async function rollbackExecutedOperationPlan(
       rolledBackCount++;
     } catch (err) {
       failedRollbackCount++;
+      const msg = err instanceof Error ? err.message : 'Unknown error';
+      failedRollbackErrors.set(rec.itemId, sanitizeShortText(msg, 160));
       auditEvents.push(
         createAuditEvent({
           category: 'OPERATION',
           action: 'OPERATION_ROLLBACK_FAILED',
           actor: 'SYSTEM',
           targetId: rec.itemId,
-          detail: `Rollback failed for "${rec.destinationPath}": ${err instanceof Error ? err.message : 'Unknown error'}`,
+          detail: `Rollback failed for "${rec.destinationPath}": ${msg}`,
         })
       );
     }
   }
 
-  const nextItems: OperationItem[] = plan.items.map((item) =>
-    rolledBackIds.has(item.id) ? { ...item, status: 'ROLLED_BACK' } : item
-  );
+  const nextItems: OperationItem[] = workingPlan.items.map((item) => {
+    if (rolledBackIds.has(item.id)) return { ...item, status: 'ROLLED_BACK' };
+    if (failedRollbackErrors.has(item.id)) {
+      return {
+        ...item,
+        status: 'ROLLBACK_FAILED',
+        errorMessage: failedRollbackErrors.get(item.id),
+      };
+    }
+    return item;
+  });
 
-  auditEvents.push(
-    createAuditEvent({
-      category: 'OPERATION',
-      action: 'OPERATION_PLAN_ROLLED_BACK',
+  const now = Date.now();
+  const updatedJournal: OperationJournalEntry[] = existingJournal.map((entry) => {
+    if (entry.planId !== plan.id) return entry;
+    if (rolledBackIds.has(entry.itemId)) {
+      return {
+        ...entry,
+        status: 'ROLLED_BACK',
+        rollbackPossible: false,
+        rolledBackAt: now,
+      };
+    }
+    if (failedRollbackErrors.has(entry.itemId)) {
+      return {
+        ...entry,
+        status: 'ROLLBACK_FAILED',
+        errorMessage: failedRollbackErrors.get(entry.itemId),
+      };
+    }
+    return entry;
+  });
+
+  const finalState: OperationPlanState =
+    failedRollbackCount > 0 ? 'ROLLBACK_FAILED' : 'ROLLED_BACK';
+
+  let finalizedPlan: OperationPlan = { ...workingPlan, items: nextItems };
+  if (workingPlan.state === 'ROLLING_BACK') {
+    const endRb = transitionOperationPlanState(finalizedPlan, finalState, {
       actor: 'HUMAN',
-      targetId: plan.id,
       detail: `Rolled back ${rolledBackCount} item(s) for plan "${plan.title}" (${failedRollbackCount} rollback failure(s)).`,
-    })
-  );
+      now,
+    });
+    finalizedPlan = endRb.plan;
+    if (endRb.auditEvent) auditEvents.push(endRb.auditEvent);
+  } else {
+    auditEvents.push(
+      createAuditEvent({
+        category: 'OPERATION',
+        action: 'OPERATION_PLAN_ROLLED_BACK',
+        actor: 'HUMAN',
+        targetId: plan.id,
+        detail: `Rolled back ${rolledBackCount} item(s) for plan "${plan.title}" (${failedRollbackCount} rollback failure(s)).`,
+        now,
+      })
+    );
+  }
 
   return {
-    plan: { ...plan, items: nextItems },
+    plan: finalizedPlan,
     rolledBackCount,
     failedRollbackCount,
+    updatedJournal,
     auditEvents,
   };
 }
@@ -718,11 +1095,16 @@ export function sanitizeImportedOperationPlans(raw: unknown): OperationPlan[] {
     'DRAFT',
     'VALIDATING',
     'READY',
+    'AWAITING_APPROVAL',
     'APPROVED',
     'EXECUTING',
+    'VERIFYING',
     'COMPLETED',
     'PARTIALLY_COMPLETED',
     'FAILED',
+    'ROLLING_BACK',
+    'ROLLED_BACK',
+    'ROLLBACK_FAILED',
     'CANCELLED',
   ]);
   const validItemTypes = new Set<OperationItemType>([
@@ -732,15 +1114,19 @@ export function sanitizeImportedOperationPlans(raw: unknown): OperationPlan[] {
     'CREATE_FOLDER',
     'ARCHIVE',
     'DUPLICATE_RESOLUTION',
+    'TRASH',
+    'DELETE_PERMANENT',
   ]);
   const validItemStatuses = new Set<OperationItemStatus>([
     'PENDING',
     'VALIDATED',
     'CONFLICT',
     'EXECUTED',
+    'VERIFIED',
     'FAILED',
     'SKIPPED',
     'ROLLED_BACK',
+    'ROLLBACK_FAILED',
   ]);
 
   const cleaned: OperationPlan[] = [];
@@ -751,8 +1137,14 @@ export function sanitizeImportedOperationPlans(raw: unknown): OperationPlan[] {
     let state: OperationPlanState = validStates.has(p.state as OperationPlanState)
       ? (p.state as OperationPlanState)
       : 'DRAFT';
-    // Never allow an untrusted imported JSON file to auto-enter APPROVED or EXECUTING
-    if (state === 'APPROVED' || state === 'EXECUTING' || state === 'VALIDATING') {
+    // Never allow an untrusted imported JSON file to auto-enter APPROVED, EXECUTING, VERIFYING, or ROLLING_BACK
+    if (
+      state === 'APPROVED' ||
+      state === 'EXECUTING' ||
+      state === 'VALIDATING' ||
+      state === 'VERIFYING' ||
+      state === 'ROLLING_BACK'
+    ) {
       state = 'DRAFT';
     }
 
@@ -774,6 +1166,8 @@ export function sanitizeImportedOperationPlans(raw: unknown): OperationPlan[] {
             conflictDetail: it.conflictDetail ? sanitizeShortText(it.conflictDetail, 200) : undefined,
             errorMessage: it.errorMessage ? sanitizeShortText(it.errorMessage, 160) : undefined,
             rollbackHint: it.rollbackHint ? sanitizeShortText(it.rollbackHint, 200) : undefined,
+            // Never import pre-confirmed irreversible delete flags from untrusted JSON
+            confirmedIrreversible: false,
           }))
       : [];
 
@@ -787,6 +1181,8 @@ export function sanitizeImportedOperationPlans(raw: unknown): OperationPlan[] {
       approvedAt: state === 'DRAFT' ? undefined : p.approvedAt,
       approvedBy: state === 'DRAFT' ? undefined : p.approvedBy,
       executedAt: typeof p.executedAt === 'number' ? p.executedAt : undefined,
+      verifiedAt: typeof p.verifiedAt === 'number' ? p.verifiedAt : undefined,
+      rolledBackAt: typeof p.rolledBackAt === 'number' ? p.rolledBackAt : undefined,
       summary: p.summary ? sanitizeShortText(p.summary, 200) : undefined,
     });
   }

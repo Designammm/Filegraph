@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArchiveRestore,
   ArrowRight,
   Check,
   ChevronDown,
@@ -9,6 +10,7 @@ import {
   ExternalLink,
   Eye,
   FileSearch,
+  FolderOutput,
   Link2,
   Lock,
   Pin,
@@ -17,6 +19,7 @@ import {
   Sparkles,
   Trash2,
   Unlock,
+  Unlink,
   X,
 } from 'lucide-react';
 import {
@@ -26,7 +29,12 @@ import {
 } from '../engine/adobePreview';
 import { isRtlText } from '../engine/classifier';
 import {
+  computeIntendedLayerDestination,
+  evaluateFileOrganizationStatus,
+} from '../engine/filesystemOps';
+import {
   AssetRole,
+  DEFAULT_ORGANIZATION_CONFIG,
   DOMAIN_META,
   DomainLayer,
   FileNode,
@@ -35,6 +43,8 @@ import {
   GtdState,
   ManualLink,
   ManualLinkType,
+  OperationPlan,
+  OrganizationConfig,
   PARA_META,
   ParaStatus,
   SemanticRelationship,
@@ -58,6 +68,13 @@ interface NodeInspectorProps {
   onAcceptRelationship?: (relationshipId: string) => void;
   onRejectRelationship?: (relationshipId: string) => void;
   onFocusNode: (id: string) => void;
+  organizationConfig?: OrganizationConfig;
+  operationPlans?: OperationPlan[];
+  hasLiveWriteHandle?: boolean;
+  onOrganizeNodeToLayer?: (nodeId: string) => void;
+  onRemoveFromGraphOnly?: (nodeId: string) => void;
+  onMoveToVaultTrash?: (nodeId: string) => void;
+  onPermanentDeleteNode?: (nodeId: string, confirmedIrreversible: boolean) => void;
 }
 
 const DOMAIN_LIST: DomainLayer[] = [
@@ -123,7 +140,29 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
   onAcceptRelationship,
   onRejectRelationship,
   onFocusNode,
+  organizationConfig = DEFAULT_ORGANIZATION_CONFIG,
+  operationPlans = [],
+  hasLiveWriteHandle = false,
+  onOrganizeNodeToLayer,
+  onRemoveFromGraphOnly,
+  onMoveToVaultTrash,
+  onPermanentDeleteNode,
 }) => {
+  const [confirmPermanentDelete, setConfirmPermanentDelete] = useState(false);
+  const [acknowledgedIrreversible, setAcknowledgedIrreversible] = useState(false);
+
+  useEffect(() => {
+    setConfirmPermanentDelete(false);
+    setAcknowledgedIrreversible(false);
+  }, [node.id]);
+
+  const orgEvaluation = useMemo(
+    () => evaluateFileOrganizationStatus(node, organizationConfig, operationPlans),
+    [node, organizationConfig, operationPlans]
+  );
+  const orgStatus = orgEvaluation.status;
+  const intendedDestination = orgEvaluation.intendedDestinationPath;
+
   const [tagInput, setTagInput] = useState('');
   const [jdDraft, setJdDraft] = useState(node.johnnyDecimal || '');
   const [linkTargetQuery, setLinkTargetQuery] = useState('');
@@ -1154,6 +1193,171 @@ export const NodeInspector: React.FC<NodeInspectorProps> = ({
               >
                 {node.excerpt}
               </p>
+            </div>
+          </>
+        )}
+
+        {/* V01.16 Physical Five-Layer Organization Status & Action */}
+        <hr className="border-[var(--border-hairline)]" />
+        <div className="space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-medium text-[var(--text-muted)] flex items-center gap-1.5">
+              <FolderOutput className="w-3.5 h-3.5" />
+              Physical Layer Organization
+            </span>
+            <span
+              className="text-[10px] font-mono-tabular font-semibold"
+              style={{
+                color:
+                  orgStatus === 'ORGANIZED'
+                    ? 'var(--accent-primary)'
+                    : orgStatus === 'CONFLICT' || orgStatus === 'FAILED'
+                      ? 'var(--accent-signal)'
+                      : 'var(--text-secondary)',
+              }}
+            >
+              {orgStatus}
+            </span>
+          </div>
+
+          <div className="p-2 braun-well rounded-[3px] space-y-1 text-[10px] font-mono-tabular">
+            <div className="text-[var(--text-muted)]">Target Folder Path (Layer: {DOMAIN_META[node.domainLayer].label})</div>
+            <div className="text-[var(--text-primary)] break-all">{intendedDestination}</div>
+            <div className="text-[var(--text-muted)] font-sans leading-snug pt-0.5">
+              Classification assigns metadata only. Moving files on disk requires a validated, human-approved operation plan.
+            </div>
+          </div>
+
+          {onOrganizeNodeToLayer && orgStatus !== 'ORGANIZED' && (
+            <button
+              type="button"
+              onClick={() => onOrganizeNodeToLayer(node.id)}
+              className="braun-btn w-full h-8 px-2.5 text-[11px] font-mono-tabular"
+            >
+              <FolderOutput className="w-3.5 h-3.5 shrink-0" />
+              <span>PLAN MOVE TO LAYER FOLDER</span>
+            </button>
+          )}
+        </div>
+
+        {/* V01.16 Explicit 3-Way File Lifecycle Actions */}
+        {(onRemoveFromGraphOnly || onMoveToVaultTrash || onPermanentDeleteNode) && (
+          <>
+            <hr className="border-[var(--border-hairline)]" />
+            <div className="space-y-2 pb-2">
+              <span className="block text-[11px] font-medium text-[var(--text-muted)]">
+                File Lifecycle Actions
+              </span>
+
+              {onRemoveFromGraphOnly && (
+                <button
+                  type="button"
+                  onClick={() => onRemoveFromGraphOnly(node.id)}
+                  className="braun-btn w-full h-8 px-2.5 text-[11px] justify-between"
+                  title="Removes this file from the workspace graph only. Physical file stays untouched on disk."
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Unlink className="w-3.5 h-3.5 shrink-0" />
+                    <span>Remove from Graph</span>
+                  </span>
+                  <span className="text-[10px] font-mono-tabular text-[var(--text-muted)]">
+                    DISK UNTOUCHED
+                  </span>
+                </button>
+              )}
+
+              {onMoveToVaultTrash && (
+                <div className="space-y-1">
+                  <button
+                    type="button"
+                    onClick={() => onMoveToVaultTrash(node.id)}
+                    disabled={!hasLiveWriteHandle}
+                    className="braun-btn w-full h-8 px-2.5 text-[11px] justify-between disabled:opacity-45"
+                    title="Physically moves the file into Workspace Vault Trash (.braun-trash). Reversible from Settings -> Plans."
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <ArchiveRestore className="w-3.5 h-3.5 shrink-0" />
+                      <span>Move to Vault Trash</span>
+                    </span>
+                    <span className="text-[10px] font-mono-tabular text-[var(--text-muted)]">
+                      {organizationConfig.trashFolder}
+                    </span>
+                  </button>
+                  <p className="text-[10px] text-[var(--text-muted)] leading-snug">
+                    {hasLiveWriteHandle
+                      ? `Reversible physical move to ${organizationConfig.trashFolder}/ inside this workspace. Browser API cannot access OS Recycle Bin.`
+                      : 'Requires live mounted local directory handle with read/write permission.'}
+                  </p>
+                </div>
+              )}
+
+              {onPermanentDeleteNode && (
+                <div className="pt-1 space-y-1.5">
+                  {!confirmPermanentDelete ? (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmPermanentDelete(true)}
+                      disabled={!hasLiveWriteHandle}
+                      className="braun-btn w-full h-8 px-2.5 text-[11px] justify-between disabled:opacity-45"
+                      style={{ color: 'var(--accent-signal)' }}
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>Delete Permanently</span>
+                      </span>
+                      <span className="text-[10px] font-mono-tabular">IRREVERSIBLE</span>
+                    </button>
+                  ) : (
+                    <div className="p-2.5 braun-well rounded-[3px] border border-[var(--accent-signal)] space-y-2">
+                      <div className="flex items-start gap-1.5 text-[11px] text-[var(--accent-signal)] font-medium leading-snug">
+                        <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                        <span>
+                          Permanently delete <span className="font-mono-tabular break-all">{node.relativePath}</span> from disk? Recovery may be impossible.
+                        </span>
+                      </div>
+
+                      <label className="flex items-start gap-2 text-[10px] text-[var(--text-secondary)] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={acknowledgedIrreversible}
+                          onChange={(e) => setAcknowledgedIrreversible(e.target.checked)}
+                          className="mt-0.5"
+                        />
+                        <span>I understand this permanently deletes the file from disk and cannot be rolled back.</span>
+                      </label>
+
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={!acknowledgedIrreversible}
+                          onClick={() => {
+                            onPermanentDeleteNode(node.id, true);
+                            setConfirmPermanentDelete(false);
+                            setAcknowledgedIrreversible(false);
+                          }}
+                          className="braun-btn flex-1 h-7 px-2 text-[10px] font-mono-tabular font-semibold disabled:opacity-40"
+                          style={{
+                            borderColor: 'var(--accent-signal)',
+                            color: 'var(--accent-signal)',
+                          }}
+                        >
+                          CONFIRM PERMANENT DELETE
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setConfirmPermanentDelete(false);
+                            setAcknowledgedIrreversible(false);
+                          }}
+                          className="braun-btn h-7 px-2 text-[10px] font-mono-tabular"
+                        >
+                          CANCEL
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </>
         )}

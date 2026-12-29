@@ -26,6 +26,7 @@ const VALID_WORKSPACE_STATES = new Set<WorkspaceLifecycleState>([
   'UNMOUNTED',
   'MOUNTED',
   'SCANNING',
+  'PAUSED',
   'READY',
   'ERROR',
 ]);
@@ -48,6 +49,9 @@ export const KNOWN_WORKSPACE_TOP_KEYS = new Set([
   'scanSessions',
   'reviewTasks',
   'operationPlans',
+  'operationJournal',
+  'organizationConfig',
+  'activeScanCheckpoint',
   'auditLog',
   'preservedUnknownFields',
 ]);
@@ -138,6 +142,7 @@ export function validateRawWorkspacePayload(raw: unknown): WorkspaceValidationRe
     'scanSessions',
     'reviewTasks',
     'operationPlans',
+    'operationJournal',
     'auditLog',
   ] as const;
 
@@ -353,8 +358,17 @@ export function migrateWorkspaceState(
     operationPlans: Array.isArray(rawObj.operationPlans)
       ? (rawObj.operationPlans as OperationPlan[])
       : [],
+    operationJournal: Array.isArray(rawObj.operationJournal)
+      ? (rawObj.operationJournal as WorkspacePersistedState['operationJournal'])
+      : [],
+    ...(rawObj.organizationConfig && typeof rawObj.organizationConfig === 'object'
+      ? { organizationConfig: rawObj.organizationConfig as WorkspacePersistedState['organizationConfig'] }
+      : {}),
+    ...(rawObj.activeScanCheckpoint && typeof rawObj.activeScanCheckpoint === 'object'
+      ? { activeScanCheckpoint: rawObj.activeScanCheckpoint as WorkspacePersistedState['activeScanCheckpoint'] }
+      : {}),
     auditLog: Array.isArray(rawObj.auditLog)
-      ? (rawObj.auditLog as AuditEvent[]).slice(-200)
+      ? (rawObj.auditLog as AuditEvent[]).slice(-300)
       : [],
     ...(preservedUnknownFields ? { preservedUnknownFields } : {}),
   };

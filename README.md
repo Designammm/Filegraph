@@ -1,40 +1,43 @@
 # Filegraph
 
-**BRAUN // GRAPH-01** is an evidence-driven file knowledge graph. It explores relationships between files, projects, topics, and working context through an interactive graph interface.
+**V01_17 — Public Testing Build**
 
-The current application is built with React, TypeScript, and Vite. Workspace data is handled by the browser application; review the implementation and its limitations before relying on it for sensitive or irreplaceable archives.
+Filegraph is a local-first file intelligence prototype. It turns a selected directory into an interactive graph and provides tools for inspecting file evidence, classification, relationships, and workspace organization.
 
-## Features represented in the current source
+This repository publishes the application source for testing. It is **not** a hosted web app, a production release, or a security certification.
 
-- Interactive file graph and typed graph relationships.
-- Classification dimensions, tags, and manual links.
-- Workspace persistence, multiple vaults, and JSON import/export.
-- Evidence extraction, classification proposals, and review queues.
-- Workspace schema migration and recovery support.
-- Optional local Ollama classification support.
+## Current scope
 
-These items describe code-level capabilities. They do not certify that every workflow is complete or production-ready. See [`docs/FILEGRAPH_MANIFESTO_BILINGUAL.md`](docs/FILEGRAPH_MANIFESTO_BILINGUAL.md) for product principles and known implementation boundaries.
+- Interactive file graph and workspace navigation.
+- File metadata and content evidence extraction.
+- Classification proposals, tags, and human review.
+- Relationships between files and project context.
+- Workspace persistence, multiple workspaces, and JSON import/export.
+- Scan checkpoints, pause/resume, and interrupted-scan recovery.
+- Five-layer organization planning and filesystem operation workflows.
+
+Feature presence in source does not certify every end-to-end workflow. Treat filesystem-changing operations as experimental and test them only against disposable copies of data.
 
 ## Requirements
 
-- Node.js 22.12 or newer.
+- Node.js 22.12 or newer (Node.js 24 recommended).
 - npm.
 
-## Setup
+## Install
 
 ```powershell
-npm install
+npm ci
 ```
 
-## Development
+## Run locally
 
 ```powershell
 npm run dev
 ```
 
-Vite serves the app at `http://127.0.0.1:3000`.
+Vite serves the development app at `http://127.0.0.1:3000`.
 
-## Quality checks
+## Validate
 
 ```powershell
 npm run lint
@@ -42,45 +45,39 @@ npm test
 npm run build
 ```
 
-## Run a production build locally
+## Production preview
 
 ```powershell
 npm run build
 npm run preview
 ```
 
-The preview server uses `http://127.0.0.1:4173`. On Windows, `Launch-BraunGraph.bat` builds the app and opens the local production preview in Microsoft Edge.
+The preview server uses `http://127.0.0.1:4173`.
 
-## Configuration and privacy
+## Important limitations
 
-- Do not commit API keys, `.env.local`, personal files, or exported workspace data.
-- `.env.example` documents configuration placeholders supplied with the project. Confirm which values are used by the current source before configuring a deployment.
-- Optional Ollama integration is intended for a local service. Review endpoint validation and network behavior before changing its configuration.
-- Browser storage belongs to the browser profile and origin. Clearing browser data can affect locally stored workspaces; export important workspace data regularly.
+- This is an experimental testing build. Do not use it on the only copy of important files.
+- Scan discovery can still use substantial memory on directories containing very large numbers of entries.
+- A general-purpose Time Machine with full workspace snapshots and selective restore is not implemented.
+- Browser storage is tied to the browser profile and origin. Export important workspaces and keep independent backups.
+- The current repository does not provide a hosted deployment. Download the source and run it locally.
 
-## Project layout
+## Privacy and configuration
+
+Standard local use does not require an API key or cloud account. Optional local model integrations should be configured only with a local service you control. Do not commit personal files, workspace exports, credentials, or local environment files.
+
+## Project structure
 
 ```text
 src/
-  components/   User interface components
-  engine/       Scanning, classification, storage, relationships, and workflow logic
+  components/   User interface
+  engine/       Scanning, classification, storage, relationships, and operations
+  hooks/        Workspace orchestration
   tests/        Automated tests
-  types/        Shared TypeScript data models
-docs/           Product manifesto and project documentation
+  types/        Shared data models
+docs/           Product and system documentation
 ```
 
-## Project status
+## Status
 
-Filegraph is under active development. Treat this repository as a working project, not a release or security certification. Validate behavior with representative data before using it for important file operations.
-
-## ⚠️ Development & Testing Notice
-
-Filegraph is currently under active testing. Core features are operational, but the following capabilities are not yet enabled:
-
-- **5-Layer Organization:** Actual file transfers are disabled.
-- **Delete:** Actual filesystem deletion is disabled.
-- **Time Machine:** Global snapshots and system-wide restore are not yet implemented.
-
-These restrictions are intentional while core functionality, data integrity, and operation safety are being validated.
-
-The product vision is broader than the current implementation. More capabilities will be enabled as development progresses.
+V01_17 is published for public testing and feedback. Capabilities and limitations may change between versions. Review the source and validate behavior with representative test data before relying on it.

@@ -23,12 +23,15 @@ import {
   FileNode,
   FileProcessingState,
   FolderRule,
+  ScanCheckpoint,
   ScanSession,
   TEXT_EXTENSIONS,
   WorkspacePersistedState,
 } from '../types/graph';
 
-export const MAX_SCAN_FILES = 2500;
+export const MAX_SCAN_FILES = Number.POSITIVE_INFINITY;
+export const DEFAULT_SCAN_BATCH_SIZE = 200;
+export const DEFAULT_SCAN_QUEUE_CAP = 600;
 export const SIDECAR_FILENAME = '.braun-graph.json';
 
 const MAX_TEXT_READ_BYTES = 2 * 1024 * 1024; // 2MB
@@ -38,7 +41,7 @@ const FINGERPRINT_SLICE_BYTES = 4096; // 4KB head + 4KB tail
 const YIELD_INTERVAL = 50;
 
 export interface FsWritableLike {
-  write: (data: string | Blob) => Promise<void>;
+  write: (data: string | Blob | ArrayBuffer | Uint8Array) => Promise<void>;
   close: () => Promise<void>;
 }
 
@@ -47,6 +50,9 @@ export interface FsHandleLike {
   name: string;
   getFile?: () => Promise<File>;
   getFileHandle?: (name: string, options?: { create?: boolean }) => Promise<FsHandleLike>;
+  getDirectoryHandle?: (name: string, options?: { create?: boolean }) => Promise<FsHandleLike>;
+  removeEntry?: (name: string, options?: { recursive?: boolean }) => Promise<void>;
+  move?: (targetDir: FsHandleLike, newName?: string) => Promise<void>;
   createWritable?: () => Promise<FsWritableLike>;
   values?: () => AsyncIterable<FsHandleLike>;
   queryPermission?: (descriptor: { mode?: 'read' | 'readwrite' }) => Promise<PermissionState>;
@@ -87,6 +93,12 @@ export interface FileDiscoveryResult {
   capped: boolean;
   directoryHandle?: FsHandleLike;
   sidecarBackup?: WorkspacePersistedState;
+  /** True when cooperative pause halted discovery before full tree enumeration */
+  paused?: boolean;
+  /** Unvisited directory paths remaining when discovery paused */
+  pendingDirectories?: string[];
+  /** Directories skipped due to permission or read errors */
+  inaccessibleDirectories?: string[];
 }
 
 /** Stage 4 Output: Extracted file metadata + content fingerprint */
@@ -153,14 +165,50 @@ export interface ManagedScanResult {
   auditEvents: AuditEvent[];
   /** Remaining unprocessed entries when paused so callers can resume seamlessly */
   remainingEntries?: DiscoveredFileEntry[];
+  /** Latest durably committed checkpoint snapshot (non-null when paused/interrupted; undefined when completed/cancelled) */
+  checkpoint?: ScanCheckpoint;
+  /** Non-null when a batch commit failed due to storage/quota error (checkpoint never advanced past last durable commit) */
+  commitError?: string;
+  /** Peak in-memory discovery work-queue depth observed during this scan run */
+  peakQueueLength?: number;
+  /** Number of durably committed batches during this scan run */
+  committedBatchCount?: number;
 }
+
+export type ScanCommitFailureMode = 'pause' | 'throw';
 
 export interface ManagedScanOptions {
   folderRules: FolderRule[];
   existingPreservedMap: Map<string, FileNode>;
   onProgress?: (scanned: number, session: ScanSession) => void;
+  onDiscoverProgress?: (discoveredCount: number, activeDirectory?: string) => void;
   controller?: ScanExecutionController;
-  /** Optional resume state from a previously PAUSED ManagedScanResult */
+  /** Batch size for incremental checkpoint persistence (defaults to 200) */
+  batchSize?: number;
+  /** Bounded in-memory discovery work-queue ceiling (defaults to 600, always >= batchSize) */
+  maxQueueSize?: number;
+  /** Optional safety ceiling; defaults to unbounded (Number.POSITIVE_INFINITY) */
+  maxFiles?: number;
+  /** Additional workspace-relative folder names to ignore (e.g. custom trashFolder) */
+  ignoreFolders?: string[];
+  /** Behavior when onCheckpoint/storage commit throws (defaults to 'pause' to preserve last committed batch) */
+  commitFailureMode?: ScanCommitFailureMode;
+  /**
+   * Called after every batch and on pause so caller can persist processed nodes,
+   * scan session state, and checkpoint atomically. A checkpoint ONLY advances after
+   * this callback resolves without error.
+   */
+  onCheckpoint?: (
+    checkpoint: ScanCheckpoint,
+    batchNodes: FileNode[],
+    session: ScanSession,
+    allCommittedNodes?: FileNode[]
+  ) => Promise<void> | void;
+  /** Optional persisted ScanCheckpoint to resume after reload/restart without duplicating files */
+  resumeCheckpoint?: ScanCheckpoint;
+  /** Previously persisted nodes for this workspace when resuming from a ScanCheckpoint */
+  existingNodes?: FileNode[];
+  /** Optional in-memory resume state from a previously PAUSED ManagedScanResult */
   resumeFrom?: {
     session: ScanSession;
     processedNodes: FileNode[];
@@ -258,7 +306,11 @@ function resolvePreservedNode(
 ): FileNode | null {
   const exactKey = makeNodeKey(rootName, relPath);
   const exact = index.byKey.get(exactKey);
-  if (exact && !index.claimedIds.has(exact.id) && (exact.locked || exact.userModified)) {
+  if (
+    exact &&
+    !index.claimedIds.has(exact.id) &&
+    (exact.locked || exact.userModified || exact.verified)
+  ) {
     index.claimedIds.add(exact.id);
     return exact;
   }
@@ -267,7 +319,7 @@ function resolvePreservedNode(
     const candidates = index.byFingerprint.get(fingerprint);
     if (candidates) {
       const match = candidates.find(
-        (c) => !index.claimedIds.has(c.id) && (c.locked || c.userModified)
+        (c) => !index.claimedIds.has(c.id) && (c.locked || c.userModified || c.verified)
       );
       if (match) {
         index.claimedIds.add(match.id);
@@ -302,6 +354,11 @@ export function mergePreservedMetadata(fresh: FileNode, existing: FileNode): Fil
     fy: existing.fy,
     userModified: existing.userModified,
     trashed: existing.trashed,
+    trashedFromPath: existing.trashedFromPath,
+    trashedAt: existing.trashedAt,
+    organizationStatus: existing.organizationStatus,
+    intendedDestinationPath: existing.intendedDestinationPath,
+    lastVerifiedAt: existing.lastVerifiedAt,
     assetId: deriveStableAssetId({
       assetId: existing.assetId,
       fingerprint: fresh.fingerprint || existing.fingerprint,
@@ -335,71 +392,119 @@ export function mergePreservedMetadata(fresh: FileNode, existing: FileNode): Fil
 // STAGE 3: FILE DISCOVERY (SEPARATED FROM METADATA & CONTENT EXTRACTION)
 // ============================================================================
 
+export interface FileDiscoveryOptions {
+  /** Optional safety ceiling; defaults to unbounded (Number.POSITIVE_INFINITY) */
+  maxFiles?: number;
+  /** Additional workspace-relative folder names to ignore (e.g. custom trashFolder) */
+  ignoreFolders?: string[];
+  onDiscoverProgress?: (discoveredCount: number) => void;
+}
+
 export async function discoverFilesFromDirectoryHandle(
   rootHandle: FsHandleLike,
-  controller?: ScanExecutionController
+  controller?: ScanExecutionController,
+  options?: FileDiscoveryOptions
 ): Promise<FileDiscoveryResult> {
   const rootName = rootHandle.name || 'Local_Folder';
+  const maxFiles = options?.maxFiles ?? MAX_SCAN_FILES;
+  const extraIgnored = new Set(
+    (options?.ignoreFolders ?? []).map((f) => f.replace(/\\/g, '/').toLowerCase()).filter(Boolean)
+  );
   const discovered: DiscoveredFileEntry[] = [];
+  const inaccessibleDirectories: string[] = [];
   let skippedCount = 0;
   let capped = false;
+  let paused = false;
   let sidecarBackup: WorkspacePersistedState | undefined;
 
   // Fair BFS traversal so top-level & shallow folders discover before deep trees
   const queue: Array<{ dir: FsHandleLike; prefix: string }> = [{ dir: rootHandle, prefix: '' }];
-  let qHead = 0;
+  let visitedEntries = 0;
 
-  while (qHead < queue.length && !capped) {
+  while (queue.length > 0 && !capped) {
     if (controller?.isCancelled()) break;
-    const { dir, prefix } = queue[qHead++];
+    if (controller?.isPaused()) {
+      paused = true;
+      break;
+    }
+    const current = queue.shift()!;
+    const { dir, prefix } = current;
     if (!dir.values) continue;
 
     const childDirs: Array<{ dir: FsHandleLike; prefix: string }> = [];
 
-    for await (const entry of dir.values()) {
-      if (controller?.isCancelled()) break;
-      const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
-
-      // Auto-detect root-level portable sidecar backup without indexing it as a graph node
-      if (
-        !prefix &&
-        entry.kind === 'file' &&
-        entry.name.toLowerCase() === SIDECAR_FILENAME &&
-        entry.getFile
-      ) {
-        try {
-          const sidecarFile = await entry.getFile();
-          if (sidecarFile.size <= MAX_SIDECAR_BYTES) {
-            const rawText = await sidecarFile.text();
-            sidecarBackup = parseImportedWorkspaceJson(rawText);
-          }
-        } catch {
-          // Ignore malformed sidecar JSON
-        }
-        continue;
-      }
-
-      if (shouldIgnorePath(relPath)) {
-        skippedCount++;
-        continue;
-      }
-
-      if (entry.kind === 'directory') {
-        childDirs.push({ dir: entry, prefix: relPath });
-      } else if (entry.kind === 'file' && entry.getFile) {
-        if (discovered.length >= MAX_SCAN_FILES) {
-          capped = true;
+    try {
+      for await (const entry of dir.values()) {
+        if (controller?.isCancelled()) break;
+        if (controller?.isPaused()) {
+          paused = true;
           break;
         }
-        const fileHandle = entry;
-        discovered.push({
-          relativePath: relPath,
-          name: entry.name,
-          rootName,
-          getFile: () => fileHandle.getFile!(),
-          processingState: 'DISCOVERED',
-        });
+        visitedEntries++;
+        const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+
+        // Auto-detect root-level portable sidecar backup without indexing it as a graph node
+        if (
+          !prefix &&
+          entry.kind === 'file' &&
+          entry.name.toLowerCase() === SIDECAR_FILENAME &&
+          entry.getFile
+        ) {
+          try {
+            const sidecarFile = await entry.getFile();
+            if (sidecarFile.size <= MAX_SIDECAR_BYTES) {
+              const rawText = await sidecarFile.text();
+              sidecarBackup = parseImportedWorkspaceJson(rawText);
+            }
+          } catch {
+            // Ignore malformed sidecar JSON
+          }
+          continue;
+        }
+
+        const relLower = relPath.toLowerCase();
+        if (
+          shouldIgnorePath(relPath) ||
+          extraIgnored.has(relLower) ||
+          extraIgnored.has(entry.name.toLowerCase())
+        ) {
+          skippedCount++;
+          continue;
+        }
+
+        if (entry.kind === 'directory') {
+          childDirs.push({ dir: entry, prefix: relPath });
+        } else if (entry.kind === 'file' && entry.getFile) {
+          if (discovered.length >= maxFiles) {
+            capped = true;
+            break;
+          }
+          const fileHandle = entry;
+          discovered.push({
+            relativePath: relPath,
+            name: entry.name,
+            rootName,
+            getFile: () => fileHandle.getFile!(),
+            processingState: 'DISCOVERED',
+          });
+          if (options?.onDiscoverProgress && discovered.length % 250 === 0) {
+            options.onDiscoverProgress(discovered.length);
+          }
+        }
+
+        if (visitedEntries % 250 === 0) {
+          await yieldToEventLoop();
+        }
       }
+    } catch {
+      inaccessibleDirectories.push(prefix || '.');
+      skippedCount++;
+      continue;
+    }
+
+    if (paused) {
+      queue.unshift(current);
+      break;
     }
 
     if (!capped && !controller?.isCancelled()) {
@@ -416,14 +521,22 @@ export async function discoverFilesFromDirectoryHandle(
     capped,
     directoryHandle: rootHandle,
     sidecarBackup,
+    paused,
+    pendingDirectories: queue.map((q) => q.prefix),
+    inaccessibleDirectories,
   };
 }
 
 export async function discoverFilesFromFileList(
   fileList: FileList,
-  controller?: ScanExecutionController
+  controller?: ScanExecutionController,
+  options?: FileDiscoveryOptions
 ): Promise<FileDiscoveryResult> {
   const rawFiles = Array.from(fileList);
+  const maxFiles = options?.maxFiles ?? MAX_SCAN_FILES;
+  const extraIgnored = new Set(
+    (options?.ignoreFolders ?? []).map((f) => f.replace(/\\/g, '/').toLowerCase()).filter(Boolean)
+  );
   if (rawFiles.length === 0) {
     return {
       rootName: 'Selected_Folder',
@@ -454,7 +567,8 @@ export async function discoverFilesFromFileList(
   let capped = false;
   let sidecarBackup: WorkspacePersistedState | undefined;
 
-  for (const { file, relPath } of normalized) {
+  for (let i = 0; i < normalized.length; i++) {
+    const { file, relPath } = normalized[i];
     if (controller?.isCancelled()) break;
 
     if (relPath.toLowerCase() === SIDECAR_FILENAME) {
@@ -469,12 +583,14 @@ export async function discoverFilesFromFileList(
       continue;
     }
 
-    if (!relPath || shouldIgnorePath(relPath)) {
+    const relLower = relPath.toLowerCase();
+    const topSeg = relLower.split('/')[0];
+    if (!relPath || shouldIgnorePath(relPath) || extraIgnored.has(relLower) || extraIgnored.has(topSeg)) {
       skippedCount++;
       continue;
     }
 
-    if (discovered.length >= MAX_SCAN_FILES) {
+    if (discovered.length >= maxFiles) {
       capped = true;
       break;
     }
@@ -486,6 +602,10 @@ export async function discoverFilesFromFileList(
       getFile: () => Promise.resolve(file),
       processingState: 'DISCOVERED',
     });
+
+    if (i > 0 && i % 500 === 0) {
+      await yieldToEventLoop();
+    }
   }
 
   return {
@@ -689,46 +809,281 @@ export function createQueuedScanSession(workspaceName: string, now = Date.now())
   };
 }
 
+function normalizePathKey(p: string): string {
+  return p.replace(/\\/g, '/').toLowerCase();
+}
+
 export async function runManagedScanPipeline(
   discovery: FileDiscoveryResult,
   options: ManagedScanOptions
 ): Promise<ManagedScanResult> {
-  const { folderRules, existingPreservedMap, onProgress, controller, resumeFrom } = options;
+  const {
+    folderRules,
+    existingPreservedMap,
+    onProgress,
+    controller,
+    resumeFrom,
+    resumeCheckpoint,
+    existingNodes,
+    onCheckpoint,
+    commitFailureMode = 'pause',
+  } = options;
+  const batchSize = Math.max(1, Math.floor(options.batchSize ?? DEFAULT_SCAN_BATCH_SIZE));
   const rootName = discovery.rootName;
 
-  const nodes: FileNode[] = resumeFrom ? [...resumeFrom.processedNodes] : [];
+  // Seed committed nodes by normalized relativePath so resume/replay never produces duplicates
+  const committedNodeByNormPath = new Map<string, FileNode>();
+  if (resumeFrom) {
+    for (const n of resumeFrom.processedNodes) {
+      committedNodeByNormPath.set(normalizePathKey(n.relativePath), n);
+    }
+  } else if (Array.isArray(existingNodes)) {
+    for (const n of existingNodes) {
+      committedNodeByNormPath.set(normalizePathKey(n.relativePath), n);
+    }
+  }
+
   const fileAccessors = resumeFrom
     ? new Map<string, () => Promise<File>>(resumeFrom.fileAccessors)
     : new Map<string, () => Promise<File>>();
   const idRemap: Record<string, string> = resumeFrom ? { ...resumeFrom.idRemap } : {};
   const auditEvents: AuditEvent[] = resumeFrom ? [...resumeFrom.auditEvents] : [];
-  const processedPaths = new Set<string>(nodes.map((n) => n.relativePath));
+
+  // Only treat a path as already processed in this session if it is BOTH in checkpoint.processedPaths
+  // (or resumeFrom) AND actually present in persisted/committed nodes (prevents skipping uncommitted files).
+  const committedProcessedPaths = new Set<string>();
+  const committedProcessedPathList: string[] = [];
+  if (resumeFrom) {
+    for (const n of resumeFrom.processedNodes) {
+      const key = normalizePathKey(n.relativePath);
+      if (!committedProcessedPaths.has(key)) {
+        committedProcessedPaths.add(key);
+        committedProcessedPathList.push(n.relativePath);
+      }
+    }
+  } else if (resumeCheckpoint) {
+    for (const relPath of resumeCheckpoint.processedPaths) {
+      const key = normalizePathKey(relPath);
+      if (committedNodeByNormPath.has(key) && !committedProcessedPaths.has(key)) {
+        committedProcessedPaths.add(key);
+        committedProcessedPathList.push(relPath);
+      }
+    }
+  }
+
+  const committedFailedPathSet = new Set<string>(
+    (resumeCheckpoint?.failedPaths ?? []).map(normalizePathKey)
+  );
+  const committedFailedPathList: string[] = [...(resumeCheckpoint?.failedPaths ?? [])];
+
+  // Ensure fileAccessors remain wired for already-processed entries discovered on disk during resume
+  for (const entry of discovery.discovered) {
+    const key = normalizePathKey(entry.relativePath);
+    if (committedProcessedPaths.has(key) && !fileAccessors.has(entry.relativePath)) {
+      fileAccessors.set(entry.relativePath, entry.getFile);
+    }
+  }
 
   const preservation = buildPreservationIndex(rootName, existingPreservedMap);
 
   // Initialize or resume ScanSession state machine
-  let session: ScanSession = resumeFrom
-    ? resumeFrom.session
-    : createQueuedScanSession(rootName);
+  let session: ScanSession;
+  if (resumeFrom) {
+    session = resumeFrom.session;
+  } else if (resumeCheckpoint) {
+    session = {
+      id: resumeCheckpoint.sessionId,
+      workspaceName: rootName,
+      state:
+        resumeCheckpoint.state === 'PAUSED' ||
+        resumeCheckpoint.state === 'RESUMABLE' ||
+        resumeCheckpoint.state === 'QUEUED' ||
+        resumeCheckpoint.state === 'CREATED'
+          ? resumeCheckpoint.state
+          : 'RESUMABLE',
+      startedAt: resumeCheckpoint.startedAt,
+      discoveredCount: Math.max(resumeCheckpoint.discoveredCount, discovery.discovered.length),
+      processedCount: committedProcessedPaths.size,
+      failedCount: resumeCheckpoint.failedCount,
+      skippedCount: resumeCheckpoint.skippedCount,
+      capped: discovery.capped,
+      resumeCursor: resumeCheckpoint.resumeCursor,
+      checkpointId: resumeCheckpoint.id,
+    };
+  } else {
+    session = createQueuedScanSession(rootName);
+  }
+
+  const checkpointId = session.checkpointId ?? `ckpt-${session.id}`;
+  const totalDiscoveredCount = new Set([
+    ...committedProcessedPaths,
+    ...discovery.discovered.map((e) => normalizePathKey(e.relativePath)),
+  ]).size;
 
   const startTransition = transitionScanSession(session, 'RUNNING', {
-    discoveredCount: Math.max(session.discoveredCount, discovery.discovered.length + processedPaths.size),
-    skippedCount: discovery.skippedCount,
+    discoveredCount: Math.max(session.discoveredCount, totalDiscoveredCount),
+    skippedCount: Math.max(session.skippedCount, discovery.skippedCount),
     capped: discovery.capped,
+    checkpointId,
   });
   session = startTransition.session;
   if (startTransition.auditEvent) auditEvents.push(startTransition.auditEvent);
 
+  let commitSequence = resumeCheckpoint?.commitSequence ?? 0;
+  let committedBatchCount = resumeCheckpoint?.committedBatchCount ?? 0;
+  let lastDurableCheckpoint: ScanCheckpoint | undefined = resumeCheckpoint;
+
+  // Pending uncommitted batch staging buffers (only promoted after onCheckpoint resolves)
+  let pendingBatchNodes: FileNode[] = [];
+  let pendingProcessedPaths: string[] = [];
+  let pendingFailedPaths: string[] = [];
+  let pendingFailedDelta = 0;
+  let pendingSkippedDelta = 0;
+  let pendingResumeCursor = session.resumeCursor;
+
+  const mergeCommittedWithPendingNodes = (): FileNode[] => {
+    const merged = new Map<string, FileNode>(committedNodeByNormPath);
+    for (const node of pendingBatchNodes) {
+      merged.set(normalizePathKey(node.relativePath), node);
+    }
+    return Array.from(merged.values());
+  };
+
+  const commitStagedBatch = async (
+    checkpointState: ScanSession['state'],
+    nextIndex: number
+  ): Promise<{ ok: true; checkpoint: ScanCheckpoint } | { ok: false; error: string }> => {
+    const mergedProcessedSet = new Set<string>(committedProcessedPaths);
+    const mergedProcessedList = [...committedProcessedPathList];
+    for (const p of pendingProcessedPaths) {
+      const key = normalizePathKey(p);
+      if (!mergedProcessedSet.has(key)) {
+        mergedProcessedSet.add(key);
+        mergedProcessedList.push(p);
+      }
+    }
+
+    const mergedFailedSet = new Set<string>(committedFailedPathSet);
+    const mergedFailedList = [...committedFailedPathList];
+    for (const fp of pendingFailedPaths) {
+      const key = normalizePathKey(fp);
+      if (!mergedFailedSet.has(key)) {
+        mergedFailedSet.add(key);
+        mergedFailedList.push(fp);
+      }
+    }
+
+    const now = Date.now();
+    const nextSeq = commitSequence + 1;
+    const nextBatchCount = committedBatchCount + (pendingBatchNodes.length > 0 ? 1 : 0);
+    const candidateNodes = mergeCommittedWithPendingNodes();
+
+    const candidateSession: ScanSession = {
+      ...session,
+      state: checkpointState,
+      processedCount: mergedProcessedList.length,
+      failedCount: session.failedCount + pendingFailedDelta,
+      skippedCount: session.skippedCount + pendingSkippedDelta,
+      resumeCursor: pendingResumeCursor,
+    };
+
+    const candidateCheckpoint: ScanCheckpoint = {
+      id: checkpointId,
+      sessionId: session.id,
+      workspaceName: rootName,
+      state: checkpointState,
+      startedAt: session.startedAt,
+      updatedAt: now,
+      discoveredCount: candidateSession.discoveredCount,
+      processedCount: mergedProcessedList.length,
+      failedCount: candidateSession.failedCount,
+      skippedCount: candidateSession.skippedCount,
+      processedPaths: mergedProcessedList,
+      failedPaths: mergedFailedList,
+      pendingPaths: discovery.discovered
+        .slice(nextIndex)
+        .filter((e) => !mergedProcessedSet.has(normalizePathKey(e.relativePath)))
+        .map((e) => e.relativePath),
+      resumeCursor: pendingResumeCursor,
+      commitSequence: nextSeq,
+      committedAt: now,
+      committedBatchCount: nextBatchCount,
+      traversal: {
+        pendingDirectories: [],
+        discoveryCompleted: true,
+        inaccessibleDirectories: discovery.inaccessibleDirectories ?? [],
+      },
+    };
+
+    if (onCheckpoint) {
+      try {
+        await onCheckpoint(
+          candidateCheckpoint,
+          pendingBatchNodes,
+          candidateSession,
+          assignDynamicSuggestedJd(candidateNodes)
+        );
+      } catch (err) {
+        const errorMsg =
+          err instanceof Error ? err.message : 'Failed to durably commit scan batch checkpoint.';
+        auditEvents.push(
+          createAuditEvent({
+            category: 'SCAN',
+            action: 'SCAN_BATCH_COMMIT_FAILED',
+            actor: 'SYSTEM',
+            targetId: session.id,
+            detail: `Atomic batch commit failed (${pendingBatchNodes.length} uncommitted nodes rolled back in memory): ${errorMsg}`,
+          })
+        );
+        if (commitFailureMode === 'throw') {
+          throw err;
+        }
+        return { ok: false, error: errorMsg };
+      }
+    }
+
+    // Commit succeeded: promote staged batch to committed state
+    for (const node of pendingBatchNodes) {
+      committedNodeByNormPath.set(normalizePathKey(node.relativePath), node);
+    }
+    for (const p of pendingProcessedPaths) {
+      const key = normalizePathKey(p);
+      if (!committedProcessedPaths.has(key)) {
+        committedProcessedPaths.add(key);
+        committedProcessedPathList.push(p);
+      }
+    }
+    for (const fp of pendingFailedPaths) {
+      const key = normalizePathKey(fp);
+      if (!committedFailedPathSet.has(key)) {
+        committedFailedPathSet.add(key);
+        committedFailedPathList.push(fp);
+      }
+    }
+    commitSequence = nextSeq;
+    committedBatchCount = nextBatchCount;
+    session = candidateSession;
+    lastDurableCheckpoint = candidateCheckpoint;
+
+    pendingBatchNodes = [];
+    pendingProcessedPaths = [];
+    pendingFailedPaths = [];
+    pendingFailedDelta = 0;
+    pendingSkippedDelta = 0;
+
+    return { ok: true, checkpoint: candidateCheckpoint };
+  };
+
   // If cancelled already during discovery
   if (controller?.isCancelled()) {
     const cancelRes = transitionScanSession(session, 'CANCELLED', {
-      processedCount: nodes.length,
+      processedCount: committedProcessedPathList.length,
     });
     if (cancelRes.auditEvent) auditEvents.push(cancelRes.auditEvent);
     return {
       rootName,
-      nodes: assignDynamicSuggestedJd(nodes),
-      skippedCount: discovery.skippedCount,
+      nodes: assignDynamicSuggestedJd(Array.from(committedNodeByNormPath.values())),
+      skippedCount: session.skippedCount,
       capped: discovery.capped,
       idRemap,
       fileAccessors,
@@ -736,30 +1091,33 @@ export async function runManagedScanPipeline(
       sidecarBackup: discovery.sidecarBackup,
       session: cancelRes.session,
       auditEvents,
+      committedBatchCount,
     };
   }
 
   let processedCounter = 0;
+  const stagedProcessedSet = new Set<string>(committedProcessedPaths);
 
   for (let i = 0; i < discovery.discovered.length; i++) {
     const entry = discovery.discovered[i];
+    const normPath = normalizePathKey(entry.relativePath);
 
-    // Skip already-processed entries on resume
-    if (processedPaths.has(entry.relativePath)) {
+    // Skip already-processed entries on resume (guarantees zero duplicate nodes)
+    if (stagedProcessedSet.has(normPath)) {
       continue;
     }
 
-    // Cooperative cancellation check (leaves caller free to discard partial scan without corrupting active vault)
+    // Cooperative cancellation check — preserves all previously committed batches cleanly
     if (controller?.isCancelled()) {
       const cancelRes = transitionScanSession(session, 'CANCELLED', {
-        processedCount: nodes.length,
+        processedCount: committedProcessedPathList.length,
         resumeCursor: entry.relativePath,
       });
       if (cancelRes.auditEvent) auditEvents.push(cancelRes.auditEvent);
       return {
         rootName,
-        nodes: assignDynamicSuggestedJd(nodes),
-        skippedCount: discovery.skippedCount,
+        nodes: assignDynamicSuggestedJd(Array.from(committedNodeByNormPath.values())),
+        skippedCount: session.skippedCount,
         capped: discovery.capped,
         idRemap,
         fileAccessors,
@@ -767,28 +1125,42 @@ export async function runManagedScanPipeline(
         sidecarBackup: discovery.sidecarBackup,
         session: cancelRes.session,
         auditEvents,
+        committedBatchCount,
       };
     }
 
-    // Cooperative pause check (saves exact resumeCursor + remainingEntries for safe resumption)
+    // Cooperative pause check — atomically commits staged batch + PAUSED checkpoint before returning
     if (controller?.isPaused()) {
+      pendingResumeCursor = entry.relativePath;
       const pauseRes = transitionScanSession(session, 'PAUSED', {
-        processedCount: nodes.length,
+        processedCount: committedProcessedPathList.length + pendingProcessedPaths.length,
         resumeCursor: entry.relativePath,
       });
+      session = pauseRes.session;
       if (pauseRes.auditEvent) auditEvents.push(pauseRes.auditEvent);
+
+      const commitOutcome = await commitStagedBatch('PAUSED', i);
       return {
         rootName,
-        nodes: assignDynamicSuggestedJd(nodes),
-        skippedCount: discovery.skippedCount,
+        nodes: assignDynamicSuggestedJd(Array.from(committedNodeByNormPath.values())),
+        skippedCount: session.skippedCount,
         capped: discovery.capped,
         idRemap,
         fileAccessors,
         directoryHandle: discovery.directoryHandle,
         sidecarBackup: discovery.sidecarBackup,
-        session: pauseRes.session,
+        session: commitOutcome.ok
+          ? session
+          : {
+              ...session,
+              processedCount: committedProcessedPathList.length,
+              errorMessage: commitOutcome.error,
+            },
         auditEvents,
         remainingEntries: discovery.discovered.slice(i),
+        checkpoint: commitOutcome.ok ? commitOutcome.checkpoint : lastDurableCheckpoint,
+        commitError: commitOutcome.ok ? undefined : commitOutcome.error,
+        committedBatchCount,
       };
     }
 
@@ -811,13 +1183,14 @@ export async function runManagedScanPipeline(
       // Stage 8: Classification + validated FileProcessingState transition
       const node = classifyExtractedFile(extracted, folderRules, preserved, analysis);
 
-      nodes.push(node);
-      processedPaths.add(entry.relativePath);
+      pendingBatchNodes.push(node);
+      pendingProcessedPaths.push(entry.relativePath);
+      stagedProcessedSet.add(normPath);
       fileAccessors.set(entry.relativePath, entry.getFile);
 
       const warningDetail = extracted.contentError || analysis.warnings[0];
       if (warningDetail) {
-        session = { ...session, failedCount: session.failedCount + 1 };
+        pendingFailedDelta++;
         auditEvents.push(
           createAuditEvent({
             category: 'SCAN',
@@ -830,49 +1203,134 @@ export async function runManagedScanPipeline(
       }
 
       processedCounter++;
-      session = {
-        ...session,
-        processedCount: nodes.length,
-        resumeCursor: entry.relativePath,
-      };
-
-      if (onProgress && processedCounter % 10 === 0) {
-        onProgress(nodes.length, session);
-      }
-      if (processedCounter % YIELD_INTERVAL === 0) {
-        await yieldToEventLoop();
-      }
+      pendingResumeCursor = entry.relativePath;
     } catch (err) {
       const failedState = transitionFileProcessingState(entry.processingState, 'FAILED', {
         targetId: entry.relativePath,
         detail: err instanceof Error ? err.message : 'File extraction failed',
       });
       if (failedState.auditEvent) auditEvents.push(failedState.auditEvent);
+      if (!committedFailedPathSet.has(normPath)) {
+        pendingFailedPaths.push(entry.relativePath);
+      }
+      pendingFailedDelta++;
+      pendingSkippedDelta++;
+      continue;
+    }
+
+    if (onProgress && processedCounter % 10 === 0) {
+      onProgress(committedProcessedPathList.length + pendingProcessedPaths.length, {
+        ...session,
+        processedCount: committedProcessedPathList.length + pendingProcessedPaths.length,
+        resumeCursor: pendingResumeCursor,
+      });
+    }
+
+    // Incremental atomic batch checkpoint persistence (never inside per-file extraction catch)
+    if (pendingBatchNodes.length >= batchSize) {
+      const commitOutcome = await commitStagedBatch('RUNNING', i + 1);
+      if (!commitOutcome.ok) {
+        const pauseRes = transitionScanSession(session, 'PAUSED', {
+          processedCount: committedProcessedPathList.length,
+          errorMessage: commitOutcome.error,
+        });
+        if (pauseRes.auditEvent) auditEvents.push(pauseRes.auditEvent);
+        return {
+          rootName,
+          nodes: assignDynamicSuggestedJd(Array.from(committedNodeByNormPath.values())),
+          skippedCount: pauseRes.session.skippedCount,
+          capped: discovery.capped,
+          idRemap,
+          fileAccessors,
+          directoryHandle: discovery.directoryHandle,
+          sidecarBackup: discovery.sidecarBackup,
+          session: pauseRes.session,
+          auditEvents,
+          checkpoint: lastDurableCheckpoint,
+          commitError: commitOutcome.error,
+          committedBatchCount,
+        };
+      }
+    }
+
+    if (processedCounter % YIELD_INTERVAL === 0) {
+      await yieldToEventLoop();
+    }
+  }
+
+  // Promote any final staged batch before finalizing terminal session state
+  if (
+    pendingBatchNodes.length > 0 ||
+    pendingFailedDelta > 0 ||
+    pendingSkippedDelta > 0
+  ) {
+    if (onCheckpoint && pendingBatchNodes.length > 0) {
+      const finalCommit = await commitStagedBatch('RUNNING', discovery.discovered.length);
+      if (!finalCommit.ok) {
+        const pauseRes = transitionScanSession(session, 'PAUSED', {
+          processedCount: committedProcessedPathList.length,
+          errorMessage: finalCommit.error,
+        });
+        if (pauseRes.auditEvent) auditEvents.push(pauseRes.auditEvent);
+        return {
+          rootName,
+          nodes: assignDynamicSuggestedJd(Array.from(committedNodeByNormPath.values())),
+          skippedCount: pauseRes.session.skippedCount,
+          capped: discovery.capped,
+          idRemap,
+          fileAccessors,
+          directoryHandle: discovery.directoryHandle,
+          sidecarBackup: discovery.sidecarBackup,
+          session: pauseRes.session,
+          auditEvents,
+          checkpoint: lastDurableCheckpoint,
+          commitError: finalCommit.error,
+          committedBatchCount,
+        };
+      }
+    } else {
+      for (const node of pendingBatchNodes) {
+        committedNodeByNormPath.set(normalizePathKey(node.relativePath), node);
+      }
+      for (const p of pendingProcessedPaths) {
+        const key = normalizePathKey(p);
+        if (!committedProcessedPaths.has(key)) {
+          committedProcessedPaths.add(key);
+          committedProcessedPathList.push(p);
+        }
+      }
       session = {
         ...session,
-        failedCount: session.failedCount + 1,
-        skippedCount: session.skippedCount + 1,
+        processedCount: committedProcessedPathList.length,
+        failedCount: session.failedCount + pendingFailedDelta,
+        skippedCount: session.skippedCount + pendingSkippedDelta,
       };
     }
   }
 
+  const finalNodes = Array.from(committedNodeByNormPath.values());
+
   // Finalize ScanSession state accurately based on failures vs successes
   let terminalState: ScanSession['state'] = 'COMPLETED';
-  if (session.failedCount > 0 && nodes.length === 0 && discovery.discovered.length > 0) {
+  if (session.failedCount > 0 && finalNodes.length === 0 && discovery.discovered.length > 0) {
     terminalState = 'FAILED';
   } else if (session.failedCount > 0 || discovery.capped) {
     terminalState = 'PARTIALLY_COMPLETED';
   }
 
   const endRes = transitionScanSession(session, terminalState, {
-    processedCount: nodes.length,
+    processedCount: committedProcessedPathList.length,
     resumeCursor: undefined,
   });
   if (endRes.auditEvent) auditEvents.push(endRes.auditEvent);
 
+  if (onProgress) {
+    onProgress(finalNodes.length, endRes.session);
+  }
+
   return {
     rootName,
-    nodes: assignDynamicSuggestedJd(nodes),
+    nodes: assignDynamicSuggestedJd(finalNodes),
     skippedCount: endRes.session.skippedCount,
     capped: discovery.capped,
     idRemap,
@@ -881,5 +1339,926 @@ export async function runManagedScanPipeline(
     sidecarBackup: discovery.sidecarBackup,
     session: endRes.session,
     auditEvents,
+    committedBatchCount,
+  };
+}
+
+// ============================================================================
+// BOUNDED, PAUSABLE, CRASH-SAFE INCREMENTAL DIRECTORY SCANNER
+// ============================================================================
+
+async function resolveDirectoryHandleByPath(
+  rootHandle: FsHandleLike,
+  relDirPath: string
+): Promise<FsHandleLike> {
+  if (!relDirPath) return rootHandle;
+  const segments = relDirPath.split('/').filter(Boolean);
+  let current = rootHandle;
+
+  for (const seg of segments) {
+    if (typeof current.getDirectoryHandle === 'function') {
+      current = await current.getDirectoryHandle(seg);
+    } else if (typeof current.values === 'function') {
+      let found: FsHandleLike | null = null;
+      for await (const child of current.values()) {
+        if (child.kind === 'directory' && child.name === seg) {
+          found = child;
+          break;
+        }
+      }
+      if (!found) {
+        throw new Error(`Directory not found: "${relDirPath}"`);
+      }
+      current = found;
+    } else {
+      throw new Error(`Directory handle does not support traversal for "${relDirPath}"`);
+    }
+  }
+
+  return current;
+}
+
+async function resolveFileHandleByPath(
+  rootHandle: FsHandleLike,
+  relFilePath: string
+): Promise<FsHandleLike> {
+  const normalized = relFilePath.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  const slash = normalized.lastIndexOf('/');
+  const parentPath = slash >= 0 ? normalized.slice(0, slash) : '';
+  const fileName = slash >= 0 ? normalized.slice(slash + 1) : normalized;
+  const parentDir = await resolveDirectoryHandleByPath(rootHandle, parentPath);
+
+  if (typeof parentDir.getFileHandle === 'function') {
+    return parentDir.getFileHandle(fileName);
+  }
+  if (typeof parentDir.values === 'function') {
+    for await (const child of parentDir.values()) {
+      if (child.kind === 'file' && child.name === fileName) {
+        return child;
+      }
+    }
+  }
+  throw new Error(`File not found: "${relFilePath}"`);
+}
+
+function compareEntryNameDeterministic(a: FsHandleLike, b: FsHandleLike): number {
+  if (a.name < b.name) return -1;
+  if (a.name > b.name) return 1;
+  return 0;
+}
+
+/**
+ * Streaming, bounded-memory directory scanner that interleaves directory discovery,
+ * file processing, and atomic batch checkpointing without loading the full tree
+ * into RAM.
+ *
+ * Guarantees:
+ * - In-memory discovery workQueue is strictly bounded by `maxQueueSize` (default 600).
+ * - Cooperative `pause()` and `cancel()` signals are checked during BOTH directory
+ *   traversal AND file processing.
+ * - Checkpoints ONLY advance after `onCheckpoint` durably commits the batch + session.
+ * - Inaccessible directories (EACCES / permission errors) are isolated without
+ *   terminating the scan.
+ * - Resuming from a persisted `ScanCheckpoint` continues from the exact durable
+ *   traversal position without skipping files or duplicating nodes.
+ */
+export async function runIncrementalDirectoryScan(
+  rootHandle: FsHandleLike,
+  options: ManagedScanOptions
+): Promise<ManagedScanResult> {
+  const {
+    folderRules,
+    existingPreservedMap,
+    onProgress,
+    onDiscoverProgress,
+    controller,
+    resumeCheckpoint,
+    existingNodes,
+    onCheckpoint,
+    commitFailureMode = 'pause',
+  } = options;
+
+  const rootName = rootHandle.name || 'Local_Folder';
+  const batchSize = Math.max(1, Math.floor(options.batchSize ?? DEFAULT_SCAN_BATCH_SIZE));
+  const maxQueueSize = Math.max(
+    batchSize,
+    Math.floor(options.maxQueueSize ?? DEFAULT_SCAN_QUEUE_CAP)
+  );
+  const maxFiles = options.maxFiles ?? MAX_SCAN_FILES;
+  const extraIgnored = new Set(
+    (options.ignoreFolders ?? []).map((f) => f.replace(/\\/g, '/').toLowerCase()).filter(Boolean)
+  );
+
+  // 1. Seed durably committed workspace nodes (prevents losing pre-existing vault nodes or prior batches)
+  const committedNodeByNormPath = new Map<string, FileNode>();
+  if (Array.isArray(existingNodes)) {
+    for (const n of existingNodes) {
+      committedNodeByNormPath.set(normalizePathKey(n.relativePath), n);
+    }
+  }
+
+  // 2. Crash-safe verification: only treat a path as already processed in THIS session if
+  //    it is BOTH listed in resumeCheckpoint.processedPaths AND present in persisted existingNodes.
+  const committedProcessedPaths = new Set<string>();
+  const committedProcessedPathList: string[] = [];
+  const requeuedMissingFromWorkspace: string[] = [];
+  if (resumeCheckpoint) {
+    for (const relPath of resumeCheckpoint.processedPaths) {
+      const key = normalizePathKey(relPath);
+      if (committedNodeByNormPath.has(key)) {
+        if (!committedProcessedPaths.has(key)) {
+          committedProcessedPaths.add(key);
+          committedProcessedPathList.push(relPath);
+        }
+      } else {
+        requeuedMissingFromWorkspace.push(relPath);
+      }
+    }
+  }
+
+  const committedFailedPathSet = new Set<string>(
+    (resumeCheckpoint?.failedPaths ?? []).map(normalizePathKey)
+  );
+  const committedFailedPathList: string[] = [...(resumeCheckpoint?.failedPaths ?? [])];
+  const inaccessibleDirsSet = new Set<string>(
+    resumeCheckpoint?.traversal?.inaccessibleDirectories ?? []
+  );
+
+  const fileAccessors = new Map<string, () => Promise<File>>();
+  const idRemap: Record<string, string> = {};
+  const auditEvents: AuditEvent[] = [];
+  const preservation = buildPreservationIndex(rootName, existingPreservedMap);
+
+  // 3. Restore durable traversal position (or start fresh at root '')
+  let pendingDirectories: string[];
+  let activeDirectory: string | undefined;
+  let activeDirectoryCursor: string | undefined;
+  let discoveryCompleted: boolean;
+
+  if (resumeCheckpoint?.traversal) {
+    pendingDirectories = [...resumeCheckpoint.traversal.pendingDirectories];
+    activeDirectory = resumeCheckpoint.traversal.activeDirectory;
+    activeDirectoryCursor = resumeCheckpoint.traversal.activeDirectoryCursor;
+    discoveryCompleted = Boolean(resumeCheckpoint.traversal.discoveryCompleted);
+  } else {
+    // Fresh scan OR legacy checkpoint without traversal state: start from root (processedPaths skip already committed files)
+    pendingDirectories = [''];
+    activeDirectory = undefined;
+    activeDirectoryCursor = undefined;
+    discoveryCompleted = false;
+  }
+
+  const pendingDirDedup = new Set<string>(pendingDirectories);
+  if (activeDirectory !== undefined) {
+    pendingDirDedup.add(activeDirectory);
+  }
+
+  // Deferred string paths from checkpoint.pendingPaths + any checkpoint paths missing from workspace
+  const deferredPendingPaths: string[] = [];
+  const deferredSeen = new Set<string>();
+  const enqueueDeferredPath = (relPath: string) => {
+    const key = normalizePathKey(relPath);
+    if (committedProcessedPaths.has(key) || deferredSeen.has(key)) return;
+    deferredSeen.add(key);
+    deferredPendingPaths.push(relPath);
+  };
+  for (const p of requeuedMissingFromWorkspace) enqueueDeferredPath(p);
+  for (const p of resumeCheckpoint?.pendingPaths ?? []) enqueueDeferredPath(p);
+
+  // Bounded in-memory discovery work queue
+  const workQueue: DiscoveredFileEntry[] = [];
+  const queuedPathSet = new Set<string>();
+  let peakQueueLength = 0;
+  let sidecarBackup: WorkspacePersistedState | undefined;
+  let capped = false;
+  let totalEligibleSeen = Math.max(
+    resumeCheckpoint?.discoveredCount ?? 0,
+    committedProcessedPathList.length + deferredPendingPaths.length
+  );
+
+  // 4. Initialize or resume ScanSession
+  let session: ScanSession;
+  if (resumeCheckpoint) {
+    session = {
+      id: resumeCheckpoint.sessionId,
+      workspaceName: rootName,
+      state:
+        resumeCheckpoint.state === 'PAUSED' ||
+        resumeCheckpoint.state === 'RESUMABLE' ||
+        resumeCheckpoint.state === 'QUEUED' ||
+        resumeCheckpoint.state === 'CREATED'
+          ? resumeCheckpoint.state
+          : 'RESUMABLE',
+      startedAt: resumeCheckpoint.startedAt,
+      discoveredCount: totalEligibleSeen,
+      processedCount: committedProcessedPathList.length,
+      failedCount: resumeCheckpoint.failedCount,
+      skippedCount: resumeCheckpoint.skippedCount,
+      capped: false,
+      resumeCursor: resumeCheckpoint.resumeCursor,
+      checkpointId: resumeCheckpoint.id,
+    };
+  } else {
+    session = createQueuedScanSession(rootName);
+  }
+
+  const checkpointId = session.checkpointId ?? `ckpt-${session.id}`;
+  const startTransition = transitionScanSession(session, 'RUNNING', {
+    discoveredCount: Math.max(session.discoveredCount, totalEligibleSeen),
+    checkpointId,
+  });
+  session = startTransition.session;
+  if (startTransition.auditEvent) auditEvents.push(startTransition.auditEvent);
+
+  let commitSequence = resumeCheckpoint?.commitSequence ?? 0;
+  let committedBatchCount = resumeCheckpoint?.committedBatchCount ?? 0;
+  let lastDurableCheckpoint: ScanCheckpoint | undefined = resumeCheckpoint;
+
+  // Staged uncommitted batch buffers
+  let pendingBatchNodes: FileNode[] = [];
+  let pendingProcessedPaths: string[] = [];
+  let pendingFailedPaths: string[] = [];
+  let pendingFailedDelta = 0;
+  let pendingSkippedDelta = 0;
+  let pendingResumeCursor = session.resumeCursor;
+  const stagedProcessedSet = new Set<string>(committedProcessedPaths);
+
+  // Active single-directory sorted buffer (cleared on directory completion, pause, or cancel)
+  let activeDirChildren: FsHandleLike[] | null = null;
+  let activeDirChildIdx = 0;
+  let visitedEntries = 0;
+  let processedCounter = 0;
+
+  const mergeCommittedWithPendingNodes = (): FileNode[] => {
+    const merged = new Map<string, FileNode>(committedNodeByNormPath);
+    for (const node of pendingBatchNodes) {
+      merged.set(normalizePathKey(node.relativePath), node);
+    }
+    return Array.from(merged.values());
+  };
+
+  const buildCurrentPendingPathList = (): string[] => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const entry of workQueue) {
+      const key = normalizePathKey(entry.relativePath);
+      if (!stagedProcessedSet.has(key) && !seen.has(key)) {
+        seen.add(key);
+        out.push(entry.relativePath);
+      }
+    }
+    for (const relPath of deferredPendingPaths) {
+      const key = normalizePathKey(relPath);
+      if (!stagedProcessedSet.has(key) && !seen.has(key)) {
+        seen.add(key);
+        out.push(relPath);
+      }
+    }
+    return out;
+  };
+
+  const commitStagedBatch = async (
+    checkpointState: ScanSession['state']
+  ): Promise<{ ok: true; checkpoint: ScanCheckpoint } | { ok: false; error: string }> => {
+    const mergedProcessedSet = new Set<string>(committedProcessedPaths);
+    const mergedProcessedList = [...committedProcessedPathList];
+    for (const p of pendingProcessedPaths) {
+      const key = normalizePathKey(p);
+      if (!mergedProcessedSet.has(key)) {
+        mergedProcessedSet.add(key);
+        mergedProcessedList.push(p);
+      }
+    }
+
+    const mergedFailedSet = new Set<string>(committedFailedPathSet);
+    const mergedFailedList = [...committedFailedPathList];
+    for (const fp of pendingFailedPaths) {
+      const key = normalizePathKey(fp);
+      if (!mergedFailedSet.has(key)) {
+        mergedFailedSet.add(key);
+        mergedFailedList.push(fp);
+      }
+    }
+
+    const now = Date.now();
+    const nextSeq = commitSequence + 1;
+    const nextBatchCount = committedBatchCount + (pendingBatchNodes.length > 0 ? 1 : 0);
+    const candidateNodes = mergeCommittedWithPendingNodes();
+
+    const candidateSession: ScanSession = {
+      ...session,
+      state: checkpointState,
+      discoveredCount: Math.max(
+        session.discoveredCount,
+        totalEligibleSeen,
+        mergedProcessedList.length
+      ),
+      processedCount: mergedProcessedList.length,
+      failedCount: session.failedCount + pendingFailedDelta,
+      skippedCount: session.skippedCount + pendingSkippedDelta,
+      capped,
+      resumeCursor: pendingResumeCursor,
+    };
+
+    const candidateCheckpoint: ScanCheckpoint = {
+      id: checkpointId,
+      sessionId: session.id,
+      workspaceName: rootName,
+      state: checkpointState,
+      startedAt: session.startedAt,
+      updatedAt: now,
+      discoveredCount: candidateSession.discoveredCount,
+      processedCount: mergedProcessedList.length,
+      failedCount: candidateSession.failedCount,
+      skippedCount: candidateSession.skippedCount,
+      processedPaths: mergedProcessedList,
+      failedPaths: mergedFailedList,
+      pendingPaths: buildCurrentPendingPathList(),
+      resumeCursor: pendingResumeCursor,
+      commitSequence: nextSeq,
+      committedAt: now,
+      committedBatchCount: nextBatchCount,
+      traversal: {
+        pendingDirectories: [...pendingDirectories],
+        ...(activeDirectory !== undefined ? { activeDirectory } : {}),
+        ...(activeDirectoryCursor !== undefined ? { activeDirectoryCursor } : {}),
+        discoveryCompleted,
+        inaccessibleDirectories: Array.from(inaccessibleDirsSet),
+      },
+    };
+
+    if (onCheckpoint) {
+      try {
+        await onCheckpoint(
+          candidateCheckpoint,
+          pendingBatchNodes,
+          candidateSession,
+          assignDynamicSuggestedJd(candidateNodes)
+        );
+      } catch (err) {
+        const errorMsg =
+          err instanceof Error ? err.message : 'Failed to durably commit scan batch checkpoint.';
+        auditEvents.push(
+          createAuditEvent({
+            category: 'SCAN',
+            action: 'SCAN_BATCH_COMMIT_FAILED',
+            actor: 'SYSTEM',
+            targetId: session.id,
+            detail: `Atomic batch commit failed (${pendingBatchNodes.length} uncommitted nodes not marked processed): ${errorMsg}`,
+          })
+        );
+        if (commitFailureMode === 'throw') {
+          throw err;
+        }
+        return { ok: false, error: errorMsg };
+      }
+    }
+
+    // Commit durably persisted -> promote staged batch into committed state
+    for (const node of pendingBatchNodes) {
+      committedNodeByNormPath.set(normalizePathKey(node.relativePath), node);
+    }
+    for (const p of pendingProcessedPaths) {
+      const key = normalizePathKey(p);
+      if (!committedProcessedPaths.has(key)) {
+        committedProcessedPaths.add(key);
+        committedProcessedPathList.push(p);
+      }
+    }
+    for (const fp of pendingFailedPaths) {
+      const key = normalizePathKey(fp);
+      if (!committedFailedPathSet.has(key)) {
+        committedFailedPathSet.add(key);
+        committedFailedPathList.push(fp);
+      }
+    }
+    commitSequence = nextSeq;
+    committedBatchCount = nextBatchCount;
+    session = candidateSession;
+    lastDurableCheckpoint = candidateCheckpoint;
+
+    pendingBatchNodes = [];
+    pendingProcessedPaths = [];
+    pendingFailedPaths = [];
+    pendingFailedDelta = 0;
+    pendingSkippedDelta = 0;
+
+    return { ok: true, checkpoint: candidateCheckpoint };
+  };
+
+  /**
+   * Refills bounded workQueue up to `targetFill` (never exceeding `maxQueueSize`)
+   * using deferred checkpoint paths first, then streaming directory traversal.
+   * Checks pause and cancellation on every single entry.
+   */
+  const discoverUntilQueueTarget = async (targetFill: number): Promise<void> => {
+    const capTarget = Math.min(maxQueueSize, Math.max(1, targetFill));
+
+    // 1. Hydrate deferred pendingPaths from previous checkpoint up to capTarget
+    while (deferredPendingPaths.length > 0 && workQueue.length < capTarget) {
+      if (controller?.isCancelled() || controller?.isPaused()) return;
+      const relPath = deferredPendingPaths.shift()!;
+      const normKey = normalizePathKey(relPath);
+      if (stagedProcessedSet.has(normKey) || queuedPathSet.has(normKey)) continue;
+
+      try {
+        const fileHandle = await resolveFileHandleByPath(rootHandle, relPath);
+        if (!fileHandle.getFile) continue;
+        queuedPathSet.add(normKey);
+        workQueue.push({
+          relativePath: relPath,
+          name: fileHandle.name,
+          rootName,
+          getFile: () => fileHandle.getFile!(),
+          processingState: 'DISCOVERED',
+        });
+        peakQueueLength = Math.max(peakQueueLength, workQueue.length);
+      } catch (err) {
+        // File may have been deleted/unreadable between pause and resume; record isolated error
+        if (!committedFailedPathSet.has(normKey)) {
+          pendingFailedPaths.push(relPath);
+        }
+        pendingFailedDelta++;
+        pendingSkippedDelta++;
+        auditEvents.push(
+          createAuditEvent({
+            category: 'SCAN',
+            action: 'RESUME_PENDING_FILE_MISSING',
+            actor: 'SYSTEM',
+            targetId: relPath,
+            detail: `Skipped pending file "${relPath}" on resume: ${err instanceof Error ? err.message : 'unavailable'}`,
+          })
+        );
+      }
+    }
+
+    // 2. Incrementally stream directories while workQueue has capacity
+    while (!discoveryCompleted && !capped && workQueue.length < capTarget) {
+      if (controller?.isCancelled() || controller?.isPaused()) return;
+
+      // Select next directory if none is currently open
+      if (activeDirectory === undefined) {
+        if (pendingDirectories.length === 0) {
+          discoveryCompleted = true;
+          break;
+        }
+        activeDirectory = pendingDirectories.shift()!;
+        activeDirectoryCursor = undefined;
+        activeDirChildren = null;
+        activeDirChildIdx = 0;
+      }
+
+      // Enumerate immediate children of `activeDirectory` once (sorted deterministically)
+      if (activeDirChildren === null) {
+        const dirPathForRead = activeDirectory;
+        try {
+          const dirHandle = await resolveDirectoryHandleByPath(rootHandle, dirPathForRead);
+          if (!dirHandle.values) {
+            activeDirectory = undefined;
+            activeDirectoryCursor = undefined;
+            continue;
+          }
+
+          const rawChildren: FsHandleLike[] = [];
+          let interruptedDuringRead = false;
+          for await (const entry of dirHandle.values()) {
+            if (controller?.isCancelled() || controller?.isPaused()) {
+              interruptedDuringRead = true;
+              break;
+            }
+            rawChildren.push(entry);
+            visitedEntries++;
+            if (visitedEntries % 250 === 0) {
+              await yieldToEventLoop();
+            }
+          }
+
+          if (interruptedDuringRead) {
+            // Leave activeDirectory + activeDirectoryCursor untouched so resume re-opens cleanly
+            return;
+          }
+
+          rawChildren.sort(compareEntryNameDeterministic);
+          activeDirChildren = rawChildren;
+          activeDirChildIdx = 0;
+
+          // Fast-forward past activeDirectoryCursor if resuming mid-directory
+          if (activeDirectoryCursor !== undefined) {
+            while (
+              activeDirChildIdx < activeDirChildren.length &&
+              activeDirChildren[activeDirChildIdx].name <= activeDirectoryCursor
+            ) {
+              activeDirChildIdx++;
+            }
+          }
+        } catch (err) {
+          // Isolate inaccessible / permission-denied directory without terminating scan
+          const label = dirPathForRead || '.';
+          inaccessibleDirsSet.add(label);
+          const normDirKey = normalizePathKey(label);
+          if (!committedFailedPathSet.has(normDirKey)) {
+            pendingFailedPaths.push(label);
+          }
+          pendingFailedDelta++;
+          pendingSkippedDelta++;
+          auditEvents.push(
+            createAuditEvent({
+              category: 'SCAN',
+              action: 'DIRECTORY_ACCESS_FAILED',
+              actor: 'SYSTEM',
+              targetId: label,
+              detail: `Inaccessible directory "${label}" skipped: ${err instanceof Error ? err.message : 'permission denied'}`,
+            })
+          );
+          activeDirectory = undefined;
+          activeDirectoryCursor = undefined;
+          activeDirChildren = null;
+          activeDirChildIdx = 0;
+          continue;
+        }
+      }
+
+      // Consume immediate children up to bounded queue target, checking pause/cancel on EVERY entry
+      while (
+        activeDirChildren !== null &&
+        activeDirChildIdx < activeDirChildren.length &&
+        workQueue.length < capTarget &&
+        !capped
+      ) {
+        if (controller?.isCancelled() || controller?.isPaused()) {
+          return;
+        }
+
+        const entry = activeDirChildren[activeDirChildIdx++];
+        const prefix = activeDirectory;
+        const relPath = prefix ? `${prefix}/${entry.name}` : entry.name;
+
+        // Auto-detect root-level portable sidecar backup without indexing it as a graph node
+        if (
+          !prefix &&
+          entry.kind === 'file' &&
+          entry.name.toLowerCase() === SIDECAR_FILENAME &&
+          entry.getFile
+        ) {
+          try {
+            const sidecarFile = await entry.getFile();
+            if (sidecarFile.size <= MAX_SIDECAR_BYTES) {
+              const rawText = await sidecarFile.text();
+              sidecarBackup = parseImportedWorkspaceJson(rawText);
+            }
+          } catch {
+            // Ignore malformed sidecar JSON
+          }
+          activeDirectoryCursor = entry.name;
+          continue;
+        }
+
+        const relLower = relPath.toLowerCase();
+        if (
+          shouldIgnorePath(relPath) ||
+          extraIgnored.has(relLower) ||
+          extraIgnored.has(entry.name.toLowerCase())
+        ) {
+          pendingSkippedDelta++;
+          activeDirectoryCursor = entry.name;
+          continue;
+        }
+
+        if (entry.kind === 'directory') {
+          if (!pendingDirDedup.has(relPath)) {
+            pendingDirDedup.add(relPath);
+            pendingDirectories.push(relPath);
+          }
+          activeDirectoryCursor = entry.name;
+        } else if (entry.kind === 'file' && entry.getFile) {
+          const normKey = normalizePathKey(relPath);
+          if (stagedProcessedSet.has(normKey)) {
+            // Wire file accessor for already-processed file on resume without re-queuing
+            if (!fileAccessors.has(relPath)) {
+              const fh = entry;
+              fileAccessors.set(relPath, () => fh.getFile!());
+            }
+            activeDirectoryCursor = entry.name;
+            continue;
+          }
+
+          if (committedProcessedPathList.length + pendingProcessedPaths.length + workQueue.length >= maxFiles) {
+            capped = true;
+            break;
+          }
+
+          if (!queuedPathSet.has(normKey)) {
+            const fileHandle = entry;
+            queuedPathSet.add(normKey);
+            workQueue.push({
+              relativePath: relPath,
+              name: entry.name,
+              rootName,
+              getFile: () => fileHandle.getFile!(),
+              processingState: 'DISCOVERED',
+            });
+            totalEligibleSeen++;
+            peakQueueLength = Math.max(peakQueueLength, workQueue.length);
+
+            if (onDiscoverProgress && totalEligibleSeen % 25 === 0) {
+              onDiscoverProgress(totalEligibleSeen, activeDirectory);
+            }
+          }
+          activeDirectoryCursor = entry.name;
+        }
+      }
+
+      // Finished all entries in `activeDirectory`
+      if (activeDirChildren !== null && activeDirChildIdx >= activeDirChildren.length) {
+        activeDirectory = undefined;
+        activeDirectoryCursor = undefined;
+        activeDirChildren = null;
+        activeDirChildIdx = 0;
+      }
+    }
+  };
+
+  // ============================================================================
+  // MAIN INTERLEAVED DISCOVERY + BATCH PROCESSING + ATOMIC COMMIT LOOP
+  // ============================================================================
+
+  while (true) {
+    // 1. Check cancellation before discovery/processing step
+    if (controller?.isCancelled()) {
+      activeDirChildren = null;
+      const cancelRes = transitionScanSession(session, 'CANCELLED', {
+        processedCount: committedProcessedPathList.length,
+        discoveredCount: Math.max(session.discoveredCount, totalEligibleSeen),
+        resumeCursor: pendingResumeCursor,
+      });
+      if (cancelRes.auditEvent) auditEvents.push(cancelRes.auditEvent);
+      return {
+        rootName,
+        nodes: assignDynamicSuggestedJd(Array.from(committedNodeByNormPath.values())),
+        skippedCount: cancelRes.session.skippedCount,
+        capped,
+        idRemap,
+        fileAccessors,
+        directoryHandle: rootHandle,
+        sidecarBackup,
+        session: cancelRes.session,
+        auditEvents,
+        peakQueueLength,
+        committedBatchCount,
+      };
+    }
+
+    // 2. Check pause before discovery/processing step
+    if (controller?.isPaused()) {
+      activeDirChildren = null;
+      const pauseRes = transitionScanSession(session, 'PAUSED', {
+        processedCount: committedProcessedPathList.length + pendingProcessedPaths.length,
+        discoveredCount: Math.max(session.discoveredCount, totalEligibleSeen),
+        resumeCursor: pendingResumeCursor,
+      });
+      session = pauseRes.session;
+      if (pauseRes.auditEvent) auditEvents.push(pauseRes.auditEvent);
+
+      const commitOutcome = await commitStagedBatch('PAUSED');
+      return {
+        rootName,
+        nodes: assignDynamicSuggestedJd(Array.from(committedNodeByNormPath.values())),
+        skippedCount: session.skippedCount,
+        capped,
+        idRemap,
+        fileAccessors,
+        directoryHandle: rootHandle,
+        sidecarBackup,
+        session: commitOutcome.ok
+          ? session
+          : {
+              ...session,
+              processedCount: committedProcessedPathList.length,
+              errorMessage: commitOutcome.error,
+            },
+        auditEvents,
+        checkpoint: commitOutcome.ok ? commitOutcome.checkpoint : lastDurableCheckpoint,
+        commitError: commitOutcome.ok ? undefined : commitOutcome.error,
+        peakQueueLength,
+        committedBatchCount,
+      };
+    }
+
+    // 3. Refill bounded queue when it drops below batchSize and discovery still has work
+    if (
+      workQueue.length < batchSize &&
+      (!discoveryCompleted || deferredPendingPaths.length > 0) &&
+      !capped
+    ) {
+      await discoverUntilQueueTarget(Math.min(maxQueueSize, Math.max(batchSize * 2, batchSize)));
+    }
+
+    // Re-check pause/cancel immediately after discovery step
+    if (controller?.isCancelled() || controller?.isPaused()) {
+      continue;
+    }
+
+    // 4. Exit loop once queue is drained AND discovery is exhausted (or capped)
+    if (workQueue.length === 0) {
+      if (discoveryCompleted || capped || (pendingDirectories.length === 0 && activeDirectory === undefined && deferredPendingPaths.length === 0)) {
+        discoveryCompleted = true;
+        break;
+      }
+      continue;
+    }
+
+    // 5. Process one file at a time (atomic unit of work), committing every `batchSize` files
+    const entry = workQueue.shift()!;
+    const normPath = normalizePathKey(entry.relativePath);
+    queuedPathSet.delete(normPath);
+
+    if (stagedProcessedSet.has(normPath)) {
+      continue;
+    }
+
+    try {
+      const metadata = await extractFileMetadata(entry);
+      const extracted = await extractFileContent(metadata);
+      const analysis = await analyzeFileContent(extracted);
+      const preserved = resolvePreservedNode(
+        rootName,
+        entry.relativePath,
+        metadata.sizeBytes,
+        metadata.fingerprint,
+        preservation,
+        idRemap
+      );
+      const node = classifyExtractedFile(extracted, folderRules, preserved, analysis);
+
+      pendingBatchNodes.push(node);
+      pendingProcessedPaths.push(entry.relativePath);
+      stagedProcessedSet.add(normPath);
+      fileAccessors.set(entry.relativePath, entry.getFile);
+
+      const warningDetail = extracted.contentError || analysis.warnings[0];
+      if (warningDetail) {
+        pendingFailedDelta++;
+        auditEvents.push(
+          createAuditEvent({
+            category: 'SCAN',
+            action: 'CONTENT_EXTRACTION_WARNING',
+            actor: 'SYSTEM',
+            targetId: entry.relativePath,
+            detail: `Extraction warning on "${entry.relativePath}": ${warningDetail}`,
+          })
+        );
+      }
+
+      processedCounter++;
+      pendingResumeCursor = entry.relativePath;
+    } catch (err) {
+      const failedState = transitionFileProcessingState(entry.processingState, 'FAILED', {
+        targetId: entry.relativePath,
+        detail: err instanceof Error ? err.message : 'File extraction failed',
+      });
+      if (failedState.auditEvent) auditEvents.push(failedState.auditEvent);
+      if (!committedFailedPathSet.has(normPath)) {
+        pendingFailedPaths.push(entry.relativePath);
+      }
+      pendingFailedDelta++;
+      pendingSkippedDelta++;
+      continue;
+    }
+
+    if (onProgress && processedCounter % 10 === 0) {
+      onProgress(committedProcessedPathList.length + pendingProcessedPaths.length, {
+        ...session,
+        discoveredCount: Math.max(session.discoveredCount, totalEligibleSeen),
+        processedCount: committedProcessedPathList.length + pendingProcessedPaths.length,
+        resumeCursor: pendingResumeCursor,
+      });
+    }
+
+    // Atomic batch commit once batchSize files are staged (never inside per-file extraction catch)
+    if (pendingBatchNodes.length >= batchSize) {
+      const commitOutcome = await commitStagedBatch('RUNNING');
+      if (!commitOutcome.ok) {
+        activeDirChildren = null;
+        const pauseRes = transitionScanSession(session, 'PAUSED', {
+          processedCount: committedProcessedPathList.length,
+          discoveredCount: Math.max(session.discoveredCount, totalEligibleSeen),
+          errorMessage: commitOutcome.error,
+        });
+        if (pauseRes.auditEvent) auditEvents.push(pauseRes.auditEvent);
+        return {
+          rootName,
+          nodes: assignDynamicSuggestedJd(Array.from(committedNodeByNormPath.values())),
+          skippedCount: pauseRes.session.skippedCount,
+          capped,
+          idRemap,
+          fileAccessors,
+          directoryHandle: rootHandle,
+          sidecarBackup,
+          session: pauseRes.session,
+          auditEvents,
+          checkpoint: lastDurableCheckpoint,
+          commitError: commitOutcome.error,
+          peakQueueLength,
+          committedBatchCount,
+        };
+      }
+    }
+
+    if (processedCounter % YIELD_INTERVAL === 0) {
+      await yieldToEventLoop();
+    }
+  }
+
+  // 6. Commit any remaining partial batch before finalizing terminal state
+  if (
+    pendingBatchNodes.length > 0 ||
+    pendingFailedDelta > 0 ||
+    pendingSkippedDelta > 0
+  ) {
+    if (onCheckpoint && pendingBatchNodes.length > 0) {
+      const finalCommit = await commitStagedBatch('RUNNING');
+      if (!finalCommit.ok) {
+        const pauseRes = transitionScanSession(session, 'PAUSED', {
+          processedCount: committedProcessedPathList.length,
+          discoveredCount: Math.max(session.discoveredCount, totalEligibleSeen),
+          errorMessage: finalCommit.error,
+        });
+        if (pauseRes.auditEvent) auditEvents.push(pauseRes.auditEvent);
+        return {
+          rootName,
+          nodes: assignDynamicSuggestedJd(Array.from(committedNodeByNormPath.values())),
+          skippedCount: pauseRes.session.skippedCount,
+          capped,
+          idRemap,
+          fileAccessors,
+          directoryHandle: rootHandle,
+          sidecarBackup,
+          session: pauseRes.session,
+          auditEvents,
+          checkpoint: lastDurableCheckpoint,
+          commitError: finalCommit.error,
+          peakQueueLength,
+          committedBatchCount,
+        };
+      }
+    } else {
+      for (const node of pendingBatchNodes) {
+        committedNodeByNormPath.set(normalizePathKey(node.relativePath), node);
+      }
+      for (const p of pendingProcessedPaths) {
+        const key = normalizePathKey(p);
+        if (!committedProcessedPaths.has(key)) {
+          committedProcessedPaths.add(key);
+          committedProcessedPathList.push(p);
+        }
+      }
+      session = {
+        ...session,
+        discoveredCount: Math.max(session.discoveredCount, totalEligibleSeen),
+        processedCount: committedProcessedPathList.length,
+        failedCount: session.failedCount + pendingFailedDelta,
+        skippedCount: session.skippedCount + pendingSkippedDelta,
+      };
+    }
+  }
+
+  const finalNodes =
+    discoveryCompleted && !capped && inaccessibleDirsSet.size === 0
+      ? Array.from(committedNodeByNormPath.entries())
+          .filter(([normKey]) => committedProcessedPaths.has(normKey))
+          .map(([, node]) => node)
+      : Array.from(committedNodeByNormPath.values());
+
+  let terminalState: ScanSession['state'] = 'COMPLETED';
+  if (session.failedCount > 0 && finalNodes.length === 0 && totalEligibleSeen > 0) {
+    terminalState = 'FAILED';
+  } else if (session.failedCount > 0 || inaccessibleDirsSet.size > 0 || capped) {
+    terminalState = 'PARTIALLY_COMPLETED';
+  }
+
+  const endRes = transitionScanSession(session, terminalState, {
+    discoveredCount: Math.max(session.discoveredCount, totalEligibleSeen),
+    processedCount: committedProcessedPathList.length,
+    resumeCursor: undefined,
+  });
+  if (endRes.auditEvent) auditEvents.push(endRes.auditEvent);
+
+  if (onProgress) {
+    onProgress(finalNodes.length, endRes.session);
+  }
+
+  return {
+    rootName,
+    nodes: assignDynamicSuggestedJd(finalNodes),
+    skippedCount: endRes.session.skippedCount,
+    capped,
+    idRemap,
+    fileAccessors,
+    directoryHandle: rootHandle,
+    sidecarBackup,
+    session: endRes.session,
+    auditEvents,
+    peakQueueLength,
+    committedBatchCount,
   };
 }

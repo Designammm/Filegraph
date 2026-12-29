@@ -40,6 +40,7 @@ const IGNORED_SEGMENTS = new Set([
   'windows',
   'temp',
   'cache',
+  '.braun-trash',
 ]);
 
 const GENERIC_SINGLE_WORD_STEMS = new Set([

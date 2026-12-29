@@ -3,11 +3,15 @@ import type {
   ClassificationDecision,
   ContentRepresentation,
   ExtractedFact,
+  FileOrganizationStatus,
   FileProcessingState,
+  OperationJournalEntry,
   OperationPlan,
+  OrganizationConfig,
   RelationshipEvidence,
   RelationshipState,
   ReviewTask,
+  ScanCheckpoint,
   ScanSession,
   SemanticRelationship,
   SemanticRelationshipType,
@@ -105,6 +109,13 @@ export interface FileNode {
   facts?: ExtractedFact[];
   classificationHistory?: ClassificationDecision[];
   lastError?: string;
+
+  // V01.16 Physical Organization & Trash Recovery Tracking
+  organizationStatus?: FileOrganizationStatus;
+  intendedDestinationPath?: string;
+  lastVerifiedAt?: number;
+  trashedFromPath?: string;
+  trashedAt?: number;
 }
 
 export interface ManualLink {
@@ -180,12 +191,15 @@ export interface WorkspacePersistedState {
   ollama: OllamaConfig;
   updatedAt: number;
 
-  // Phase 1 Additive System-Modeling Extensions
+  // Phase 1 + V01.16 Additive System-Modeling Extensions
   workspaceState?: WorkspaceLifecycleState;
   relationships?: SemanticRelationship[];
   scanSessions?: ScanSession[];
   reviewTasks?: ReviewTask[];
   operationPlans?: OperationPlan[];
+  operationJournal?: OperationJournalEntry[];
+  organizationConfig?: OrganizationConfig;
+  activeScanCheckpoint?: ScanCheckpoint | null;
   auditLog?: AuditEvent[];
   preservedUnknownFields?: Record<string, unknown>;
 }

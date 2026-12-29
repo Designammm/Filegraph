@@ -1,4 +1,5 @@
 import { DomainLayer, FileNode, GraphEdge, LayoutMode, ParaStatus } from '../types/graph';
+import { sanitizeFinite } from './viewportMath';
 
 export interface SimNode {
   id: string;
@@ -20,6 +21,15 @@ export interface ZoneAnchor {
   colorKey?: DomainLayer;
 }
 
+export interface LayerBasin {
+  layer: DomainLayer;
+  label: string;
+  cx: number;
+  cy: number;
+  radius: number;
+  count: number;
+}
+
 export interface ExplodeMeta {
   ringRadii: number[];
   orphanTray: {
@@ -30,6 +40,18 @@ export interface ExplodeMeta {
     count: number;
   } | null;
 }
+
+export const MAX_WORLD_EXTENT = 30_000;
+const LARGE_GRAPH_FORCE_THRESHOLD = 600;
+const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
+
+const ALL_DOMAIN_LAYERS: DomainLayer[] = [
+  'FILES_ASSETS',
+  'TASKS_PROJECTS',
+  'KNOWLEDGE',
+  'TOOLS_SYSTEMS',
+  'ARCHIVE_BACKUP',
+];
 
 export const PARA_ANCHORS: Record<ParaStatus, ZoneAnchor> = {
   PROJECT: { key: 'PROJECT', label: '1. PROJECTS', x: -320, y: -215 },
@@ -76,6 +98,13 @@ export const LAYER_ANCHORS: Record<DomainLayer, ZoneAnchor> = {
   },
 };
 
+function clampCoord(val: number): number {
+  const safe = sanitizeFinite(val, 0);
+  if (safe > MAX_WORLD_EXTENT) return MAX_WORLD_EXTENT;
+  if (safe < -MAX_WORLD_EXTENT) return -MAX_WORLD_EXTENT;
+  return safe;
+}
+
 function hashSeed(str: string): number {
   let h = 2166136261;
   for (let i = 0; i < str.length; i++) {
@@ -112,6 +141,63 @@ function masterRoleBonus(file: FileNode): number {
   return 0;
 }
 
+/**
+ * Computes non-overlapping, bounded spatial basins for the five DomainLayers.
+ * Basin radii grow sublinearly as O(sqrt(count)) and are arranged on a guaranteed
+ * non-overlapping pentagon so even 25,000+ nodes stay cleanly partitioned and bounded.
+ */
+export function computeFiveLayerBasins(
+  layerCounts: Partial<Record<DomainLayer, number>>
+): Record<DomainLayer, LayerBasin> {
+  const radii: Record<DomainLayer, number> = {
+    FILES_ASSETS: 140,
+    TASKS_PROJECTS: 140,
+    KNOWLEDGE: 140,
+    TOOLS_SYSTEMS: 140,
+    ARCHIVE_BACKUP: 140,
+  };
+
+  let maxRadius = 140;
+  for (const layer of ALL_DOMAIN_LAYERS) {
+    const cnt = Math.max(0, layerCounts[layer] ?? 0);
+    // Spacing scales smoothly with sqrt(cnt); capped cleanly within world bounds
+    const r = Math.min(4800, Math.max(140, 92 + Math.sqrt(cnt) * 18.5));
+    radii[layer] = r;
+    if (r > maxRadius) maxRadius = r;
+  }
+
+  // Pentagon chord between adjacent vertices = 2 * R * sin(pi/5) ~= 1.17557 * R
+  // Guarantee chord >= 2 * maxRadius + gap so no two basins ever touch or overlap
+  const gap = Math.max(110, maxRadius * 0.22);
+  const ringRadius = Math.min(
+    MAX_WORLD_EXTENT - maxRadius - 200,
+    Math.max(330, (2 * maxRadius + gap) / (2 * Math.sin(Math.PI / 5)))
+  );
+
+  // Place TASKS_PROJECTS at top (-pi/2), KNOWLEDGE upper-right, ARCHIVE_BACKUP lower-right,
+  // TOOLS_SYSTEMS lower-left, FILES_ASSETS upper-left (preserving original visual orientation)
+  const orderedAngles: Array<[DomainLayer, number]> = [
+    ['TASKS_PROJECTS', -Math.PI / 2],
+    ['KNOWLEDGE', -Math.PI / 2 + (2 * Math.PI) / 5],
+    ['ARCHIVE_BACKUP', -Math.PI / 2 + (4 * Math.PI) / 5],
+    ['TOOLS_SYSTEMS', -Math.PI / 2 + (6 * Math.PI) / 5],
+    ['FILES_ASSETS', -Math.PI / 2 + (8 * Math.PI) / 5],
+  ];
+
+  const basins = {} as Record<DomainLayer, LayerBasin>;
+  for (const [layer, angle] of orderedAngles) {
+    basins[layer] = {
+      layer,
+      label: LAYER_ANCHORS[layer].label,
+      cx: Math.cos(angle) * ringRadius,
+      cy: Math.sin(angle) * ringRadius,
+      radius: radii[layer],
+      count: Math.max(0, layerCounts[layer] ?? 0),
+    };
+  }
+  return basins;
+}
+
 interface GridCell {
   gx: number;
   gy: number;
@@ -128,18 +214,53 @@ export class ForceGraphSimulation {
   public layoutMode: LayoutMode = 'FREE_FORCE';
   public alpha = 1.0;
 
+  // Dynamic bounded 5-layer basins & target coordinates
+  public layerBasins: Record<DomainLayer, LayerBasin> = computeFiveLayerBasins({});
+  public paraSpan = { x: 320, y: 215, halfW: 260, halfH: 185 };
+
   // EXPLODE_RADIAL computed targets, spanning-tree edges & guide geometry
   public treeEdgeIds = new Set<string>();
   public explodeTargets = new Map<string, { x: number; y: number }>();
   public explodeMeta: ExplodeMeta = { ringRadii: [], orphanTray: null };
 
+  // Deterministic packing targets for FIVE_LAYERS / PARA_QUADRANTS / large FREE_FORCE
+  private structuredTargets = new Map<string, { x: number; y: number }>();
+
   private draggedNodeId: string | null = null;
   private lastGraphSignature = '';
 
+  public getLayerBasins(): LayerBasin[] {
+    return ALL_DOMAIN_LAYERS.map((l) => this.layerBasins[l]);
+  }
+
+  public getLayerBounds(layer: DomainLayer): {
+    minX: number;
+    maxX: number;
+    minY: number;
+    maxY: number;
+  } {
+    const basin = this.layerBasins[layer];
+    return {
+      minX: basin.cx - basin.radius,
+      maxX: basin.cx + basin.radius,
+      minY: basin.cy - basin.radius,
+      maxY: basin.cy + basin.radius,
+    };
+  }
+
   public syncData(files: FileNode[], edges: GraphEdge[], layoutMode: LayoutMode): void {
-    const prevPositions = new Map<string, { x: number; y: number; vx: number; vy: number; pinned: boolean }>();
+    const prevPositions = new Map<
+      string,
+      { x: number; y: number; vx: number; vy: number; pinned: boolean }
+    >();
     for (const n of this.nodes) {
-      prevPositions.set(n.id, { x: n.x, y: n.y, vx: n.vx, vy: n.vy, pinned: n.pinned });
+      prevPositions.set(n.id, {
+        x: clampCoord(n.x),
+        y: clampCoord(n.y),
+        vx: sanitizeFinite(n.vx, 0),
+        vy: sanitizeFinite(n.vy, 0),
+        pinned: n.pinned,
+      });
     }
 
     const prevNodeCount = this.nodes.length;
@@ -149,6 +270,30 @@ export class ForceGraphSimulation {
       degreeMap.set(e.target, (degreeMap.get(e.target) || 0) + 1);
     }
 
+    // Recompute dynamic 5-layer basins & PARA quadrant spans based on current counts
+    const layerCounts: Partial<Record<DomainLayer, number>> = {};
+    const paraCounts: Record<ParaStatus, number> = {
+      PROJECT: 0,
+      AREA: 0,
+      RESOURCE: 0,
+      ARCHIVE: 0,
+    };
+    for (const f of files) {
+      layerCounts[f.domainLayer] = (layerCounts[f.domainLayer] ?? 0) + 1;
+      if (paraCounts[f.paraStatus] !== undefined) {
+        paraCounts[f.paraStatus]++;
+      }
+    }
+    this.layerBasins = computeFiveLayerBasins(layerCounts);
+    const maxPara = Math.max(1, paraCounts.PROJECT, paraCounts.AREA, paraCounts.RESOURCE, paraCounts.ARCHIVE);
+    const quadHalf = Math.min(4800, Math.max(240, 140 + Math.sqrt(maxPara) * 20));
+    this.paraSpan = {
+      x: quadHalf + 80,
+      y: quadHalf * 0.72 + 70,
+      halfW: quadHalf,
+      halfH: quadHalf * 0.72,
+    };
+
     const layoutChanged = this.layoutMode !== layoutMode;
     this.layoutMode = layoutMode;
     this.edges = edges;
@@ -157,16 +302,28 @@ export class ForceGraphSimulation {
     const nextNodes: SimNode[] = files.map((file, idx) => {
       const prev = prevPositions.get(file.id);
       const degree = degreeMap.get(file.id) || 0;
-      const radius = Math.min(18, Math.max(7, 7 + Math.sqrt(degree) * 2.5));
+      const radius = files.length > 3000
+        ? Math.min(11, Math.max(4, 4.5 + Math.sqrt(degree) * 1.4))
+        : Math.min(18, Math.max(7, 7 + Math.sqrt(degree) * 2.5));
       const isPinned = Boolean(file.pinned ?? prev?.pinned);
 
       if (prev) {
+        const useFx =
+          isPinned &&
+          layoutMode === 'FREE_FORCE' &&
+          typeof file.fx === 'number' &&
+          Number.isFinite(file.fx);
+        const useFy =
+          isPinned &&
+          layoutMode === 'FREE_FORCE' &&
+          typeof file.fy === 'number' &&
+          Number.isFinite(file.fy);
         return {
           id: file.id,
-          x: isPinned && layoutMode === 'FREE_FORCE' && typeof file.fx === 'number' ? file.fx : prev.x,
-          y: isPinned && layoutMode === 'FREE_FORCE' && typeof file.fy === 'number' ? file.fy : prev.y,
-          vx: prev.vx,
-          vy: prev.vy,
+          x: clampCoord(useFx ? file.fx! : prev.x),
+          y: clampCoord(useFy ? file.fy! : prev.y),
+          vx: sanitizeFinite(prev.vx, 0),
+          vy: sanitizeFinite(prev.vy, 0),
           radius,
           degree,
           pinned: isPinned,
@@ -175,11 +332,17 @@ export class ForceGraphSimulation {
       }
 
       addedCount++;
-      if (isPinned && typeof file.fx === 'number' && typeof file.fy === 'number') {
+      if (
+        isPinned &&
+        typeof file.fx === 'number' &&
+        typeof file.fy === 'number' &&
+        Number.isFinite(file.fx) &&
+        Number.isFinite(file.fy)
+      ) {
         return {
           id: file.id,
-          x: file.fx,
-          y: file.fy,
+          x: clampCoord(file.fx),
+          y: clampCoord(file.fy),
           vx: 0,
           vy: 0,
           radius,
@@ -190,12 +353,16 @@ export class ForceGraphSimulation {
       }
 
       const angle = hashSeed(file.id) * Math.PI * 2 + idx * 0.37;
-      const spread = 85 + hashSeed(file.id + ':r') * 250;
       const anchor = this.getAnchorForFile(file, layoutMode);
+      const maxSpread =
+        layoutMode === 'FIVE_LAYERS'
+          ? Math.max(24, this.layerBasins[file.domainLayer].radius - radius - 14)
+          : Math.min(900, 90 + Math.sqrt(files.length) * 16);
+      const spread = Math.sqrt(hashSeed(file.id + ':r')) * maxSpread;
       return {
         id: file.id,
-        x: anchor.x + Math.cos(angle) * spread,
-        y: anchor.y + Math.sin(angle) * spread,
+        x: clampCoord(anchor.x + Math.cos(angle) * spread),
+        y: clampCoord(anchor.y + Math.sin(angle) * spread),
         vx: 0,
         vy: 0,
         radius,
@@ -207,14 +374,24 @@ export class ForceGraphSimulation {
 
     const removedNodes = nextNodes.length < prevNodeCount;
 
-    let edgeHash = edges.length;
+    // Lightweight O(N) structural signature avoiding giant string allocations for 25k nodes
+    let sigHash = edges.length * 31 + nextNodes.length;
     for (let i = 0; i < edges.length; i++) {
       const eid = edges[i].id;
-      edgeHash = (Math.imul(edgeHash, 31) + eid.length + eid.charCodeAt(0) + eid.charCodeAt(eid.length - 1)) | 0;
+      sigHash =
+        (Math.imul(sigHash, 31) + eid.length + eid.charCodeAt(0) + eid.charCodeAt(eid.length - 1)) | 0;
     }
-    const nextSignature = `${edges.length}:${edgeHash}|${nextNodes
-      .map((n) => `${n.id}:${n.file.domainLayer}:${n.file.paraStatus}:${n.pinned ? 1 : 0}`)
-      .join(';')}`;
+    for (let i = 0; i < nextNodes.length; i++) {
+      const n = nextNodes[i];
+      sigHash =
+        (Math.imul(sigHash, 31) +
+          n.id.length +
+          n.file.domainLayer.charCodeAt(0) +
+          n.file.paraStatus.charCodeAt(0) +
+          (n.pinned ? 1 : 0)) |
+        0;
+    }
+    const nextSignature = `${layoutMode}:${nextNodes.length}:${edges.length}:${sigHash}`;
     const metadataOrEdgesChanged =
       this.lastGraphSignature !== '' && nextSignature !== this.lastGraphSignature;
     this.lastGraphSignature = nextSignature;
@@ -225,29 +402,206 @@ export class ForceGraphSimulation {
       this.nodeMap.set(n.id, n);
     }
 
+    this.structuredTargets.clear();
+
     if (layoutMode === 'EXPLODE_RADIAL') {
       this.computeExplodeLayout();
       this.reheat(0.95);
-    } else if (layoutChanged) {
+    } else if (layoutMode === 'FIVE_LAYERS') {
       this.treeEdgeIds.clear();
       this.explodeTargets.clear();
       this.explodeMeta = { ringRadii: [], orphanTray: null };
-      this.reheat(0.9);
-    } else if (addedCount > 0) {
-      this.reheat(0.7);
-    } else if (removedNodes || metadataOrEdgesChanged) {
-      this.reheat(0.65);
+      this.computeFiveLayersPacking(layoutChanged || nextNodes.length > LARGE_GRAPH_FORCE_THRESHOLD);
+      this.reheat(nextNodes.length > LARGE_GRAPH_FORCE_THRESHOLD ? 0.45 : 0.85);
+    } else if (layoutMode === 'PARA_QUADRANTS') {
+      this.treeEdgeIds.clear();
+      this.explodeTargets.clear();
+      this.explodeMeta = { ringRadii: [], orphanTray: null };
+      this.computeParaPacking(layoutChanged || nextNodes.length > LARGE_GRAPH_FORCE_THRESHOLD);
+      this.reheat(nextNodes.length > LARGE_GRAPH_FORCE_THRESHOLD ? 0.45 : 0.85);
+    } else {
+      this.treeEdgeIds.clear();
+      this.explodeTargets.clear();
+      this.explodeMeta = { ringRadii: [], orphanTray: null };
+      if (nextNodes.length > LARGE_GRAPH_FORCE_THRESHOLD) {
+        this.computeLargeFreeForcePacking(layoutChanged || addedCount > 0);
+        this.reheat(0.35);
+      } else if (layoutChanged) {
+        this.reheat(0.9);
+      } else if (addedCount > 0) {
+        this.reheat(0.7);
+      } else if (removedNodes || metadataOrEdgesChanged) {
+        this.reheat(0.65);
+      }
+    }
+
+    this.enforceAllBoundaries();
+  }
+
+  /**
+   * Deterministically packs every node inside its assigned DomainLayer basin using
+   * a golden-angle sunflower spiral (O(N), zero overlap, guaranteed containment).
+   */
+  private computeFiveLayersPacking(snapImmediately: boolean): void {
+    const groups: Record<DomainLayer, SimNode[]> = {
+      FILES_ASSETS: [],
+      TASKS_PROJECTS: [],
+      KNOWLEDGE: [],
+      TOOLS_SYSTEMS: [],
+      ARCHIVE_BACKUP: [],
+    };
+
+    for (const n of this.nodes) {
+      const bucket = groups[n.file.domainLayer] ?? groups.FILES_ASSETS;
+      bucket.push(n);
+    }
+
+    for (const layer of ALL_DOMAIN_LAYERS) {
+      const list = groups[layer];
+      if (list.length === 0) continue;
+      // Sort hubs toward center, leaves toward outer rim, deterministic tie-break by id
+      list.sort((a, b) => b.degree - a.degree || a.id.localeCompare(b.id));
+
+      const basin = this.layerBasins[layer];
+      const maxInnerR = Math.max(24, basin.radius - 20);
+      const total = list.length;
+
+      for (let i = 0; i < total; i++) {
+        const n = list[i];
+        const frac = total === 1 ? 0 : Math.sqrt((i + 0.5) / total);
+        const r = frac * Math.max(12, maxInnerR - n.radius);
+        const theta = i * GOLDEN_ANGLE;
+        const tx = clampCoord(basin.cx + Math.cos(theta) * r);
+        const ty = clampCoord(basin.cy + Math.sin(theta) * r);
+        this.structuredTargets.set(n.id, { x: tx, y: ty });
+        if (snapImmediately && n.id !== this.draggedNodeId) {
+          n.x = tx;
+          n.y = ty;
+          n.vx = 0;
+          n.vy = 0;
+        }
+      }
+    }
+  }
+
+  private computeParaPacking(snapImmediately: boolean): void {
+    const groups: Record<ParaStatus, SimNode[]> = {
+      PROJECT: [],
+      AREA: [],
+      RESOURCE: [],
+      ARCHIVE: [],
+    };
+    for (const n of this.nodes) {
+      const bucket = groups[n.file.paraStatus] ?? groups.RESOURCE;
+      bucket.push(n);
+    }
+
+    const centers: Record<ParaStatus, { cx: number; cy: number }> = {
+      PROJECT: { cx: -this.paraSpan.x, cy: -this.paraSpan.y },
+      AREA: { cx: this.paraSpan.x, cy: -this.paraSpan.y },
+      RESOURCE: { cx: -this.paraSpan.x, cy: this.paraSpan.y },
+      ARCHIVE: { cx: this.paraSpan.x, cy: this.paraSpan.y },
+    };
+
+    const maxR = Math.max(40, Math.min(this.paraSpan.halfW, this.paraSpan.halfH) - 24);
+
+    (['PROJECT', 'AREA', 'RESOURCE', 'ARCHIVE'] as ParaStatus[]).forEach((status) => {
+      const list = groups[status];
+      list.sort((a, b) => b.degree - a.degree || a.id.localeCompare(b.id));
+      const { cx, cy } = centers[status];
+      const total = list.length;
+      for (let i = 0; i < total; i++) {
+        const n = list[i];
+        const frac = total === 1 ? 0 : Math.sqrt((i + 0.5) / total);
+        const r = frac * Math.max(12, maxR - n.radius);
+        const theta = i * GOLDEN_ANGLE;
+        const tx = clampCoord(cx + Math.cos(theta) * r);
+        const ty = clampCoord(cy + Math.sin(theta) * r);
+        this.structuredTargets.set(n.id, { x: tx, y: ty });
+        if (snapImmediately && n.id !== this.draggedNodeId) {
+          n.x = tx;
+          n.y = ty;
+          n.vx = 0;
+          n.vy = 0;
+        }
+      }
+    });
+  }
+
+  /**
+   * Fast O(N) bounded layout for large FREE_FORCE graphs (> 600 nodes) so 2,500–25,000
+   * node vaults render immediately with finite coordinates and zero repulsion explosion.
+   */
+  private computeLargeFreeForcePacking(snapUnpinned: boolean): void {
+    const sorted = [...this.nodes].sort(
+      (a, b) =>
+        b.degree - a.degree ||
+        a.file.domainLayer.localeCompare(b.file.domainLayer) ||
+        a.id.localeCompare(b.id)
+    );
+    const total = sorted.length;
+    const maxR = Math.min(MAX_WORLD_EXTENT * 0.45, Math.max(360, 120 + Math.sqrt(total) * 22));
+
+    for (let i = 0; i < total; i++) {
+      const n = sorted[i];
+      if (n.pinned && typeof n.file.fx === 'number' && typeof n.file.fy === 'number') {
+        const tx = clampCoord(n.file.fx);
+        const ty = clampCoord(n.file.fy);
+        this.structuredTargets.set(n.id, { x: tx, y: ty });
+        continue;
+      }
+      const frac = total === 1 ? 0 : Math.sqrt((i + 0.5) / total);
+      const r = frac * maxR;
+      const theta = i * GOLDEN_ANGLE;
+      const tx = clampCoord(Math.cos(theta) * r);
+      const ty = clampCoord(Math.sin(theta) * r);
+      this.structuredTargets.set(n.id, { x: tx, y: ty });
+      if (snapUnpinned && !n.pinned && n.id !== this.draggedNodeId) {
+        n.x = tx;
+        n.y = ty;
+        n.vx = 0;
+        n.vy = 0;
+      }
+    }
+  }
+
+  private clampNodeToActiveDomain(n: SimNode): void {
+    n.x = clampCoord(n.x);
+    n.y = clampCoord(n.y);
+    n.vx = sanitizeFinite(n.vx, 0);
+    n.vy = sanitizeFinite(n.vy, 0);
+
+    if (this.layoutMode === 'FIVE_LAYERS' && n.id !== this.draggedNodeId) {
+      const basin = this.layerBasins[n.file.domainLayer] ?? this.layerBasins.FILES_ASSETS;
+      const dx = n.x - basin.cx;
+      const dy = n.y - basin.cy;
+      const maxR = Math.max(12, basin.radius - n.radius - 6);
+      const distSq = dx * dx + dy * dy;
+      if (distSq > maxR * maxR) {
+        const dist = Math.sqrt(distSq) || 1;
+        n.x = basin.cx + (dx / dist) * maxR;
+        n.y = basin.cy + (dy / dist) * maxR;
+        n.vx *= 0.25;
+        n.vy *= 0.25;
+      }
+    }
+  }
+
+  private enforceAllBoundaries(): void {
+    for (const n of this.nodes) {
+      this.clampNodeToActiveDomain(n);
     }
   }
 
   private getAnchorForFile(file: FileNode, mode: LayoutMode): { x: number; y: number } {
     if (mode === 'PARA_QUADRANTS') {
-      const a = PARA_ANCHORS[file.paraStatus];
-      return { x: a.x, y: a.y };
+      const signX = file.paraStatus === 'PROJECT' || file.paraStatus === 'RESOURCE' ? -1 : 1;
+      const signY = file.paraStatus === 'PROJECT' || file.paraStatus === 'AREA' ? -1 : 1;
+      return { x: signX * this.paraSpan.x, y: signY * this.paraSpan.y };
     }
     if (mode === 'FIVE_LAYERS') {
-      const a = LAYER_ANCHORS[file.domainLayer];
-      return { x: a.x, y: a.y };
+      const b = this.layerBasins[file.domainLayer] ?? this.layerBasins.FILES_ASSETS;
+      return { x: b.cx, y: b.cy };
     }
     return { x: 0, y: 0 };
   }
@@ -265,6 +619,27 @@ export class ForceGraphSimulation {
     this.explodeMeta = { ringRadii: [], orphanTray: null };
 
     if (this.nodes.length === 0) return;
+
+    // Fast bounded concentric fallback for very large vaults (> 1,500 nodes)
+    if (this.nodes.length > 1500) {
+      const sorted = [...this.nodes].sort((a, b) => b.degree - a.degree || a.id.localeCompare(b.id));
+      const maxR = Math.min(MAX_WORLD_EXTENT * 0.45, Math.max(480, Math.sqrt(sorted.length) * 24));
+      const rings = 4;
+      for (let r = 1; r <= rings; r++) {
+        this.explodeMeta.ringRadii.push((maxR * r) / rings);
+      }
+      for (let i = 0; i < sorted.length; i++) {
+        const n = sorted[i];
+        const frac = Math.sqrt((i + 0.5) / sorted.length);
+        const r = frac * maxR;
+        const theta = i * GOLDEN_ANGLE;
+        this.explodeTargets.set(n.id, {
+          x: clampCoord(Math.cos(theta) * r),
+          y: clampCoord(Math.sin(theta) * r),
+        });
+      }
+      return;
+    }
 
     const adj = new Map<string, Array<{ neighbor: string; edge: GraphEdge }>>();
     const hardDeg = new Map<string, number>();
@@ -343,7 +718,6 @@ export class ForceGraphSimulation {
       const primarySet = new Set(primary.map((n) => n.id));
       const root = electHub(primary);
 
-      // BFS Spanning Tree (hard edges prioritized before tag edges)
       const depthMap = new Map<string, number>([[root.id, 0]]);
       const parentMap = new Map<string, string | null>([[root.id, null]]);
       const childrenMap = new Map<string, string[]>();
@@ -372,7 +746,6 @@ export class ForceGraphSimulation {
         }
       }
 
-      // Compute leafWeight recursively
       const leafWeight = new Map<string, number>();
       const calcWeight = (u: string): number => {
         const kids = childrenMap.get(u) || [];
@@ -387,7 +760,6 @@ export class ForceGraphSimulation {
       };
       calcWeight(root.id);
 
-      // Initial deterministic ordering: root children by (domainLayer, folderPath), deeper by (domainLayer, id)
       const rootKids = childrenMap.get(root.id) || [];
       rootKids.sort((aId, bId) => {
         const a = this.nodeMap.get(aId)!.file;
@@ -399,7 +771,6 @@ export class ForceGraphSimulation {
         );
       });
 
-      // Count nodes per depth for ring radius calculation
       const depthCounts = new Map<number, number>();
       let maxDepth = 0;
       for (const [, d] of depthMap) {
@@ -411,16 +782,14 @@ export class ForceGraphSimulation {
       for (let d = 1; d <= maxDepth; d++) {
         const countAtDepth = depthCounts.get(d) || 1;
         const prevR = ringRadiiByDepth.get(d - 1) || 0;
-        const baseR = Math.max(
-          d * 235,
-          prevR + 195,
-          (countAtDepth * 96) / (2 * Math.PI)
+        const baseR = Math.min(
+          MAX_WORLD_EXTENT * 0.4,
+          Math.max(d * 235, prevR + 195, (countAtDepth * 96) / (2 * Math.PI))
         );
         ringRadiiByDepth.set(d, baseR);
         this.explodeMeta.ringRadii.push(baseR);
       }
 
-      // Compute coordinates for current sibling ordering using strictly disjoint angular wedges
       const computeCoords = (): Map<string, { x: number; y: number; angle: number }> => {
         const coords = new Map<string, { x: number; y: number; angle: number }>();
         const ringIndexCounter = new Map<number, number>();
@@ -447,8 +816,8 @@ export class ForceGraphSimulation {
             const r = baseR + stagger;
 
             coords.set(k, {
-              x: Math.cos(midAngle) * r,
-              y: Math.sin(midAngle) * r,
+              x: clampCoord(Math.cos(midAngle) * r),
+              y: clampCoord(Math.sin(midAngle) * r),
               angle: midAngle,
             });
 
@@ -461,7 +830,6 @@ export class ForceGraphSimulation {
         return coords;
       };
 
-      // Barycenter initial ordering for deeper children based on first coordinate pass
       let coords = computeCoords();
       for (let d = 1; d < maxDepth; d++) {
         for (const [u, ud] of depthMap) {
@@ -488,7 +856,6 @@ export class ForceGraphSimulation {
         coords = computeCoords();
       }
 
-      // 2-Opt Sibling Crossing-Minimization Pass
       const primaryEdges = this.edges.filter(
         (e) => primarySet.has(e.source) && primarySet.has(e.target)
       );
@@ -544,7 +911,6 @@ export class ForceGraphSimulation {
                 coords = candidateCoords;
                 improved = true;
               } else {
-                // Revert swap
                 kids[i + 1] = kids[i];
                 kids[i] = tmp;
               }
@@ -555,19 +921,18 @@ export class ForceGraphSimulation {
 
       maxMainRadius = 0;
       for (const [id, pt] of coords) {
-        this.explodeTargets.set(id, { x: pt.x, y: pt.y });
+        this.explodeTargets.set(id, { x: clampCoord(pt.x), y: clampCoord(pt.y) });
         const dist = Math.hypot(pt.x, pt.y);
         if (dist > maxMainRadius) maxMainRadius = dist;
       }
       maxMainRadius = Math.max(220, maxMainRadius);
     }
 
-    // 3. Secondary Disconnected Components in clean non-overlapping outer satellite sectors
+    // 3. Secondary Disconnected Components
     let outerRadius = maxMainRadius;
     if (components.length > 1) {
       const satRingBase = maxMainRadius + 245;
       const islands = components.slice(1);
-      // Place islands along the left/bottom/lower-right arc to leave top-right clear for Orphan Tray
       const startAngle = Math.PI * 0.42;
       const arcSpan = Math.PI * 1.48;
 
@@ -580,17 +945,16 @@ export class ForceGraphSimulation {
             ? Math.PI * 0.85
             : startAngle + (arcSpan * idx) / Math.max(1, islands.length - 1);
         const ringDist = satRingBase + localR;
-        const cx = Math.cos(theta) * ringDist;
-        const cy = Math.sin(theta) * ringDist;
+        const cx = clampCoord(Math.cos(theta) * ringDist);
+        const cy = clampCoord(Math.sin(theta) * ringDist);
 
         this.explodeTargets.set(localHub.id, { x: cx, y: cy });
 
-        // Local BFS tree edges for secondary island
         const others = comp.filter((n) => n.id !== localHub.id);
         others.forEach((n, i) => {
           const a = (Math.PI * 2 * i) / Math.max(1, others.length);
-          const nx = cx + Math.cos(a) * localR;
-          const ny = cy + Math.sin(a) * localR;
+          const nx = clampCoord(cx + Math.cos(a) * localR);
+          const ny = clampCoord(cy + Math.sin(a) * localR);
           this.explodeTargets.set(n.id, { x: nx, y: ny });
           const edgeToHub = (adj.get(localHub.id) || []).find((l) => l.neighbor === n.id);
           if (edgeToHub) this.treeEdgeIds.add(edgeToHub.edge.id);
@@ -607,18 +971,18 @@ export class ForceGraphSimulation {
           a.file.domainLayer.localeCompare(b.file.domainLayer) ||
           a.file.name.localeCompare(b.file.name)
       );
-      const cols = Math.min(5, Math.max(2, Math.ceil(Math.sqrt(sortedOrphans.length))));
+      const cols = Math.min(8, Math.max(2, Math.ceil(Math.sqrt(sortedOrphans.length))));
       const colStep = 156;
       const rowStep = 66;
-      const startX = outerRadius + 175;
-      const startY = -Math.max(260, outerRadius * 0.85);
+      const startX = clampCoord(outerRadius + 175);
+      const startY = clampCoord(-Math.max(260, outerRadius * 0.85));
 
       sortedOrphans.forEach((n, idx) => {
         const col = idx % cols;
         const row = Math.floor(idx / cols);
         this.explodeTargets.set(n.id, {
-          x: startX + col * colStep,
-          y: startY + row * rowStep,
+          x: clampCoord(startX + col * colStep),
+          y: clampCoord(startY + row * rowStep),
         });
       });
 
@@ -634,7 +998,7 @@ export class ForceGraphSimulation {
   }
 
   public reheat(amount = 0.85): void {
-    this.alpha = Math.max(this.alpha, amount);
+    this.alpha = Math.max(this.alpha, sanitizeFinite(amount, 0.85));
   }
 
   public setDraggedNode(id: string | null): void {
@@ -647,13 +1011,17 @@ export class ForceGraphSimulation {
   public moveNode(id: string, x: number, y: number, pin = true): void {
     const node = this.nodeMap.get(id);
     if (!node) return;
-    node.x = x;
-    node.y = y;
+    const safeX = clampCoord(x);
+    const safeY = clampCoord(y);
+    node.x = safeX;
+    node.y = safeY;
     node.vx = 0;
     node.vy = 0;
     if (pin) node.pinned = true;
     if (this.layoutMode === 'EXPLODE_RADIAL') {
-      this.explodeTargets.set(id, { x, y });
+      this.explodeTargets.set(id, { x: safeX, y: safeY });
+    } else if (this.structuredTargets.has(id)) {
+      this.structuredTargets.set(id, { x: safeX, y: safeY });
     }
     this.reheat(0.28);
   }
@@ -670,19 +1038,20 @@ export class ForceGraphSimulation {
     let dy = b.y - a.y;
     let distSq = dx * dx + dy * dy;
 
-    if (distSq < 0.01) {
-      dx = (Math.random() - 0.5) * 2;
-      dy = (Math.random() - 0.5) * 2;
+    if (!Number.isFinite(distSq) || distSq < 0.01) {
+      dx = (hashSeed(a.id + b.id) - 0.5) * 2 || 1;
+      dy = (hashSeed(b.id + a.id) - 0.5) * 2 || -1;
       distSq = dx * dx + dy * dy;
     }
 
-    if (distSq > 480_000) return;
+    if (distSq > 360_000) return;
 
     const dist = Math.sqrt(distSq);
     const ux = dx / dist;
     const uy = dy / dist;
 
-    const force = (repulsion * alpha) / Math.max(distSq, 380);
+    // Clamped force prevents sudden velocity explosions when nodes start near each other
+    const force = Math.min(18, (repulsion * alpha) / Math.max(distSq, 480));
     const fx = ux * force;
     const fy = uy * force;
 
@@ -698,10 +1067,9 @@ export class ForceGraphSimulation {
       b.vy += fy;
     }
 
-    // Collision avoidance
-    const minDist = a.radius + b.radius + 22;
+    const minDist = a.radius + b.radius + 18;
     if (dist < minDist) {
-      const overlap = (minDist - dist) * 0.45;
+      const overlap = Math.min(16, (minDist - dist) * 0.4);
       const cx = ux * overlap;
       const cy = uy * overlap;
       if (!lockA) {
@@ -720,7 +1088,6 @@ export class ForceGraphSimulation {
     const count = nodes.length;
     if (count === 0) return;
 
-    // Sleep smoothly once settled unless dragging
     if (this.alpha < 0.004 && !this.draggedNodeId) {
       return;
     }
@@ -740,8 +1107,8 @@ export class ForceGraphSimulation {
           n.x = tgt.x;
           n.y = tgt.y;
         } else {
-          n.x += dx * 0.18;
-          n.y += dy * 0.18;
+          n.x = clampCoord(n.x + dx * 0.22);
+          n.y = clampCoord(n.y + dy * 0.22);
         }
         n.vx = 0;
         n.vy = 0;
@@ -749,15 +1116,59 @@ export class ForceGraphSimulation {
       if (maxDelta < 0.35 && !this.draggedNodeId) {
         this.alpha = 0;
       } else {
-        this.alpha = Math.max(0.05, this.alpha * 0.96);
+        this.alpha = Math.max(0.04, this.alpha * 0.94);
       }
       return;
     }
 
-    const alpha = Math.max(this.alpha, this.draggedNodeId ? 0.08 : 0.004);
-    const repulsion = count > 180 ? 3200 : 4800;
+    // Fast bounded O(N) structured relaxation for FIVE_LAYERS, PARA_QUADRANTS, or large FREE_FORCE (>600 nodes)
+    if (
+      this.layoutMode === 'FIVE_LAYERS' ||
+      this.layoutMode === 'PARA_QUADRANTS' ||
+      count > LARGE_GRAPH_FORCE_THRESHOLD
+    ) {
+      let maxDelta = 0;
+      const ease = count > 2500 ? 0.35 : 0.22;
+      for (let i = 0; i < count; i++) {
+        const n = nodes[i];
+        if (this.isNodeLocked(n)) {
+          n.vx = 0;
+          n.vy = 0;
+          continue;
+        }
+        const tgt = this.structuredTargets.get(n.id);
+        if (!tgt) {
+          this.clampNodeToActiveDomain(n);
+          continue;
+        }
+        const dx = tgt.x - n.x;
+        const dy = tgt.y - n.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist > maxDelta) maxDelta = dist;
+        if (dist < 0.35) {
+          n.x = tgt.x;
+          n.y = tgt.y;
+        } else {
+          n.x += dx * ease;
+          n.y += dy * ease;
+        }
+        n.vx = 0;
+        n.vy = 0;
+        this.clampNodeToActiveDomain(n);
+      }
 
-    // 1. Node Repulsion & Collision Avoidance
+      if (maxDelta < 0.35 && !this.draggedNodeId) {
+        this.alpha = 0;
+      } else {
+        this.alpha = Math.max(0.02, this.alpha * 0.9);
+      }
+      return;
+    }
+
+    // Interactive FREE_FORCE physics for <= 600 nodes with density-normalized repulsion (no explosion)
+    const alpha = Math.max(this.alpha, this.draggedNodeId ? 0.08 : 0.004);
+    const repulsion = count > 180 ? 2800 : 4200;
+
     if (count <= 80) {
       for (let i = 0; i < count; i++) {
         const a = nodes[i];
@@ -766,7 +1177,6 @@ export class ForceGraphSimulation {
         }
       }
     } else {
-      // 2D Spatial Hash Grid (cellSize = 200) for O(N) large-vault scaling
       const CELL_SIZE = 200;
       const grid = new Map<string, GridCell>();
       const cellList: GridCell[] = [];
@@ -792,19 +1202,16 @@ export class ForceGraphSimulation {
         cell.cy /= cell.mass;
       }
 
-      // Exact repulsion within 3x3 neighboring cells + coarse center-of-mass repulsion from distant cells
       for (let cIdx = 0; cIdx < cellList.length; cIdx++) {
         const cell = cellList[cIdx];
         const cellNodes = cell.nodes;
 
-        // Intra-cell exact pairs
         for (let i = 0; i < cellNodes.length; i++) {
           for (let j = i + 1; j < cellNodes.length; j++) {
             this.applyPairRepulsion(cellNodes[i], cellNodes[j], repulsion, alpha);
           }
         }
 
-        // Adjacent 4 forward neighbors (avoids double-counting across the 3x3 neighborhood)
         const forwardOffsets: Array<[number, number]> = [
           [1, 0],
           [-1, 1],
@@ -821,7 +1228,7 @@ export class ForceGraphSimulation {
           }
         }
 
-        // Coarse cell-level center-of-mass repulsion from non-adjacent occupied cells within distSq <= 480_000
+        // Density-normalized coarse cell repulsion (sqrt(mass) cap prevents O(N) outward explosion)
         for (let oIdx = 0; oIdx < cellList.length; oIdx++) {
           const other = cellList[oIdx];
           if (Math.abs(other.gx - cell.gx) <= 1 && Math.abs(other.gy - cell.gy) <= 1) {
@@ -830,12 +1237,13 @@ export class ForceGraphSimulation {
           const cdx = other.cx - cell.cx;
           const cdy = other.cy - cell.cy;
           const cDistSq = cdx * cdx + cdy * cdy;
-          if (cDistSq > 480_000 || cDistSq < 1) continue;
+          if (cDistSq > 360_000 || cDistSq < 1) continue;
 
           const cDist = Math.sqrt(cDistSq);
           const ux = cdx / cDist;
           const uy = cdy / cDist;
-          const force = (repulsion * other.mass * alpha) / Math.max(cDistSq, 1200);
+          const effMass = Math.min(8, Math.sqrt(other.mass) * 1.6);
+          const force = Math.min(12, (repulsion * effMass * alpha) / Math.max(cDistSq, 1600));
           const fx = ux * force;
           const fy = uy * force;
 
@@ -850,7 +1258,7 @@ export class ForceGraphSimulation {
       }
     }
 
-    // 2. Typed Spring Edges (boosted breathing room: 125 / 155 / 220)
+    // 2. Typed Spring Edges
     for (const edge of this.edges) {
       const source = this.nodeMap.get(edge.source);
       const target = this.nodeMap.get(edge.target);
@@ -863,7 +1271,7 @@ export class ForceGraphSimulation {
       const restLen = edge.hard ? (edge.kind === 'stem' ? 125 : 155) : 220;
       const stiffness = edge.hard ? (edge.kind === 'manual' ? 0.085 : 0.062) : 0.016;
       const displacement = dist - restLen;
-      const pull = displacement * stiffness * alpha;
+      const pull = Math.max(-20, Math.min(20, displacement * stiffness * alpha));
 
       const fx = (dx / dist) * pull;
       const fy = (dy / dist) * pull;
@@ -878,23 +1286,24 @@ export class ForceGraphSimulation {
       }
     }
 
-    // 3. Spatial Gravity / Layout Anchors
-    const gravityStrength = this.layoutMode === 'FREE_FORCE' ? 0.016 : 0.072;
+    // 3. Spatial Gravity & Velocity Clamping
+    const gravityStrength = 0.022;
+    const maxFreeRadius = Math.min(MAX_WORLD_EXTENT * 0.45, Math.max(680, Math.sqrt(count) * 75));
 
     for (const n of nodes) {
       if (this.isNodeLocked(n)) {
         n.vx = 0;
         n.vy = 0;
+        this.clampNodeToActiveDomain(n);
         continue;
       }
 
-      const anchor = this.getAnchorForFile(n.file, this.layoutMode);
-      n.vx += (anchor.x - n.x) * gravityStrength * alpha;
-      n.vy += (anchor.y - n.y) * gravityStrength * alpha;
+      n.vx += -n.x * gravityStrength * alpha;
+      n.vy += -n.y * gravityStrength * alpha;
 
       n.vx *= 0.82;
       n.vy *= 0.82;
-      const maxSpeed = 28;
+      const maxSpeed = 24;
       const speedSq = n.vx * n.vx + n.vy * n.vy;
       if (speedSq > maxSpeed * maxSpeed) {
         const s = maxSpeed / Math.sqrt(speedSq);
@@ -904,9 +1313,19 @@ export class ForceGraphSimulation {
 
       n.x += n.vx;
       n.y += n.vy;
+
+      // Soft circular containment so FREE_FORCE never drifts to infinity
+      const distSq = n.x * n.x + n.y * n.y;
+      if (distSq > maxFreeRadius * maxFreeRadius) {
+        const dist = Math.sqrt(distSq) || 1;
+        n.x = (n.x / dist) * maxFreeRadius;
+        n.y = (n.y / dist) * maxFreeRadius;
+      }
+
+      this.clampNodeToActiveDomain(n);
     }
 
-    this.alpha *= 0.986;
+    this.alpha *= 0.985;
   }
 
   public getBounds(): { minX: number; maxX: number; minY: number; maxY: number } {
@@ -918,16 +1337,37 @@ export class ForceGraphSimulation {
     let minY = Infinity;
     let maxY = -Infinity;
 
-    // In EXPLODE_RADIAL, use final target coordinates so immediate fitToView frames perfectly
-    const useTargets = this.layoutMode === 'EXPLODE_RADIAL' && this.explodeTargets.size > 0;
+    if (this.layoutMode === 'FIVE_LAYERS') {
+      for (const basin of this.getLayerBasins()) {
+        if (basin.count === 0 && this.nodes.length > 0) continue;
+        if (basin.cx - basin.radius < minX) minX = basin.cx - basin.radius;
+        if (basin.cx + basin.radius > maxX) maxX = basin.cx + basin.radius;
+        if (basin.cy - basin.radius < minY) minY = basin.cy - basin.radius;
+        if (basin.cy + basin.radius > maxY) maxY = basin.cy + basin.radius;
+      }
+      if (Number.isFinite(minX)) {
+        return { minX, maxX, minY, maxY };
+      }
+    }
+
+    const useExplode = this.layoutMode === 'EXPLODE_RADIAL' && this.explodeTargets.size > 0;
+    const useStructured = !useExplode && this.structuredTargets.size > 0;
     for (const n of this.nodes) {
-      const pt = useTargets ? this.explodeTargets.get(n.id) : null;
-      const x = pt ? pt.x : n.x;
-      const y = pt ? pt.y : n.y;
+      const pt = useExplode
+        ? this.explodeTargets.get(n.id)
+        : useStructured
+          ? this.structuredTargets.get(n.id)
+          : null;
+      const x = clampCoord(pt ? pt.x : n.x);
+      const y = clampCoord(pt ? pt.y : n.y);
       if (x - n.radius < minX) minX = x - n.radius;
       if (x + n.radius > maxX) maxX = x + n.radius;
       if (y - n.radius < minY) minY = y - n.radius;
       if (y + n.radius > maxY) maxY = y + n.radius;
+    }
+
+    if (!Number.isFinite(minX) || !Number.isFinite(maxX)) {
+      return { minX: -300, maxX: 300, minY: -200, maxY: 200 };
     }
     return { minX, maxX, minY, maxY };
   }

@@ -1,15 +1,19 @@
 import React, { useMemo, useRef } from 'react';
 import {
+  AlertTriangle,
   ChevronDown,
   ChevronUp,
   Download,
   FolderOpen,
   FolderTree,
   HardDrive,
+  Pause,
+  Play,
   RefreshCw,
   Save,
   Search,
   Settings,
+  Square,
   Upload,
   X,
 } from 'lucide-react';
@@ -77,6 +81,17 @@ interface ControlPanelProps {
   onOpenSettings: () => void;
   openReviewCount?: number;
   onOpenReviewQueue?: () => void;
+  onPauseScan?: () => void;
+  onCancelScan?: () => void;
+  recoverableScanInfo?: {
+    processedCount: number;
+    discoveredCount: number;
+    reason: string;
+  } | null;
+  onResumeScan?: () => void;
+  onDismissRecoverableScan?: () => void;
+  interruptedOpsSummary?: string | null;
+  onOpenInterruptedPlans?: () => void;
 }
 
 const DOMAIN_ORDER: DomainLayer[] = [
@@ -149,6 +164,13 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
   onOpenSettings,
   openReviewCount = 0,
   onOpenReviewQueue,
+  onPauseScan,
+  onCancelScan,
+  recoverableScanInfo = null,
+  onResumeScan,
+  onDismissRecoverableScan,
+  interruptedOpsSummary = null,
+  onOpenInterruptedPlans,
 }) => {
   const importInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -283,6 +305,89 @@ export const ControlPanel: React.FC<ControlPanelProps> = ({
                 </button>
               )}
             </div>
+
+            {/* Active Scan Pause / Cancel Controls */}
+            {scanning && (onPauseScan || onCancelScan) && (
+              <div className="flex items-center gap-1.5">
+                {onPauseScan && (
+                  <button
+                    type="button"
+                    onClick={onPauseScan}
+                    className="braun-btn flex-1 h-7 px-2 text-[10px] font-mono-tabular"
+                    title="Pause scan cleanly at next batch checkpoint"
+                  >
+                    <Pause className="w-3 h-3 shrink-0" />
+                    <span>PAUSE SCAN</span>
+                  </button>
+                )}
+                {onCancelScan && (
+                  <button
+                    type="button"
+                    onClick={onCancelScan}
+                    className="braun-btn flex-1 h-7 px-2 text-[10px] font-mono-tabular"
+                    title="Cancel scan cleanly without losing existing workspace"
+                  >
+                    <Square className="w-3 h-3 shrink-0" />
+                    <span>CANCEL</span>
+                  </button>
+                )}
+              </div>
+            )}
+
+            {/* Recoverable Interrupted / Paused Scan Checkpoint Card */}
+            {!scanning && recoverableScanInfo && (
+              <div className="p-2 braun-well rounded-[3px] border border-[var(--accent-primary)] space-y-1.5">
+                <div className="text-[10px] font-mono-tabular text-[var(--text-primary)] leading-snug">
+                  <span className="font-semibold">RESUMABLE SCAN</span> ·{' '}
+                  {recoverableScanInfo.processedCount.toLocaleString()}
+                  {recoverableScanInfo.discoveredCount > 0
+                    ? `/${recoverableScanInfo.discoveredCount.toLocaleString()}`
+                    : ''}{' '}
+                  files checkpointed.
+                </div>
+                <div className="text-[10px] text-[var(--text-muted)] leading-snug">
+                  {recoverableScanInfo.reason}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {onResumeScan && (
+                    <button
+                      type="button"
+                      onClick={onResumeScan}
+                      className="braun-btn braun-btn-primary h-7 px-2.5 text-[10px] font-mono-tabular flex-1"
+                    >
+                      <Play className="w-3 h-3 shrink-0" />
+                      <span>RESUME SCAN</span>
+                    </button>
+                  )}
+                  {onDismissRecoverableScan && (
+                    <button
+                      type="button"
+                      onClick={onDismissRecoverableScan}
+                      className="braun-btn h-7 px-2 text-[10px] font-mono-tabular"
+                    >
+                      DISMISS
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Interrupted Operation Plan Reconciliation Alert */}
+            {interruptedOpsSummary && onOpenInterruptedPlans && (
+              <div className="p-2 braun-well rounded-[3px] border border-[var(--accent-signal)] space-y-1.5">
+                <div className="flex items-start gap-1.5 text-[10px] font-mono-tabular text-[var(--accent-signal)] leading-snug">
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                  <span>{interruptedOpsSummary}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={onOpenInterruptedPlans}
+                  className="braun-btn w-full h-7 px-2 text-[10px] font-mono-tabular"
+                >
+                  RECONCILE PLANS
+                </button>
+              </div>
+            )}
 
             {/* Auto-Detected Portable Sidecar Backup Banner */}
             {pendingSidecarInfo && (
