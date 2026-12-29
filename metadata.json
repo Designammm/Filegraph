@@ -1,0 +1,6 @@
+{
+  "name": "BRAUN // GRAPH-01",
+  "description": "Offline-capable interactive File Knowledge Graph Web Application inspired by Dieter Rams Braun functionalism with a custom HTML5 canvas force-directed physics engine.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
