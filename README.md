@@ -1,6 +1,6 @@
 # Filegraph
 
-**V01_17 — Public Testing Build**
+**V01_18 — Public Testing Build**
 
 Filegraph is a local-first file intelligence prototype. It turns a selected directory into an interactive graph and provides tools for inspecting file evidence, classification, relationships, and workspace organization.
 
@@ -80,4 +80,4 @@ docs/           Product and system documentation
 
 ## Status
 
-V01_17 is published for public testing and feedback. Capabilities and limitations may change between versions. Review the source and validate behavior with representative test data before relying on it.
+V01_18 is published for public testing and feedback. Capabilities and limitations may change between versions. Review the source and validate behavior with representative test data before relying on it.
